@@ -1108,13 +1108,12 @@ pub struct ClockSnapshot {
 }
 
 impl<N: crate::neuron::Neuron> Sim<N> {
-    /// Canonical bytes of every field this simulator owns other than [`Sim::net`] and
-    /// [`Sim::neurons`].
+    /// Canonical bytes of the clock, the mode, `exact_timing`, the ledger counters, the delivery
+    /// ring, `inject`, `touched`, and `as_of`.
     ///
-    /// Those two are public and compared with `PartialEq`. This encoding is what a caller cannot
-    /// rebuild from the public fields: the delivery ring in slot order and insertion order, the
-    /// inject buffer, `touched` in its current order, `as_of`, and `exact_timing`, together with
-    /// the clock and the ledger counters so one digest covers that whole remainder.
+    /// It does not include [`Sim::net`] or [`Sim::neurons`]. Those stay public and are compared
+    /// with `PartialEq`. The ring is in slot order, and deliveries inside a slot stay in insertion
+    /// order. `touched` stays in its current order.
     ///
     /// Layout, all little-endian: `dt` bits, mode (`0` clocked, `1` event), `t`, `epoch`, a
     /// presence byte and the value for `origin_ns` and again for `period_ns`, `exact_timing` as
@@ -2201,8 +2200,9 @@ mod tests {
         assert_eq!(hex(super::ferric_v2_digest(full)), "6d668d7e25c89249c890d895ef15b8fdcbb97dab7a1339a0a97605c6e1172d86");
     }
 
-    /// Bind is a pure check. The receipt text and every simulator field, including the private
-    /// ring, stay byte-for-byte.
+    /// Bind is a pure check. The receipt text stays byte-for-byte. [`Sim::state_bytes`] covers
+    /// the clock, mode, `exact_timing`, ledger, delivery ring, `inject`, `touched`, and `as_of`.
+    /// `net` and `neurons` are compared beside it.
     #[test]
     fn bind_leaves_the_sim_state_and_the_receipt_bytes() {
         let period = 1_000u64;

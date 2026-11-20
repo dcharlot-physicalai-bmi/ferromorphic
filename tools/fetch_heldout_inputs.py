@@ -9,7 +9,7 @@ tests/heldout_tables.rs reads target/verification/heldout_tables/manifest.json.
 from __future__ import annotations
 
 import hashlib
-import urllib.request
+import subprocess
 from pathlib import Path
 
 from neurobench_mackey import prepare
@@ -42,14 +42,22 @@ def fetch_mat(name: str, expect: str) -> None:
         print(f"have {name}")
         return
     part = dest.with_suffix(".mat.part")
+    url = ZENODO.format(name=name)
     print(f"fetch {name}", flush=True)
-    urllib.request.urlretrieve(ZENODO.format(name=name), part)
-    got = md5(part)
-    if got != expect:
-        part.unlink(missing_ok=True)
-        raise SystemExit(f"md5 {name} {got}")
-    part.replace(dest)
-    print(f"ok {name}")
+    # Zenodo closes long responses early. Resume the partial. The MD5 gate stays.
+    for attempt in range(1, 9):
+        cmd = [
+            "curl", "--fail", "--location", "--retry", "5", "--retry-all-errors",
+            "--retry-delay", "5", "--continue-at", "-", "--output", str(part), url,
+        ]
+        if subprocess.run(cmd).returncode == 0 and part.exists() and md5(part) == expect:
+            part.replace(dest)
+            print(f"ok {name}")
+            return
+        print(f"retry {name} attempt {attempt}", flush=True)
+        if attempt == 8:
+            part.unlink(missing_ok=True)
+    raise SystemExit(f"download failed {name}")
 
 
 def main() -> int:
