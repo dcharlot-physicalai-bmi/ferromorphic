@@ -1433,6 +1433,968 @@ fn parse_key(line: Option<&str>, key: &str) -> Result<u64, TimebaseError> {
     rest.parse().map_err(|_| TimebaseError::BadDt)
 }
 
+// Episode envelope v2 and the chunk binding.
+//
+// Envelope v1 above is kept byte for byte. Everything below is additive and shares no parser with
+// it. The rules are the ones agreed by the ferromorphic, ferric and ferromotion owners for the
+// SO-100 30 Hz path: reduced integer rationals for every duration, one exact round-to-nearest-even
+// for the `f64` step, and a separate per-chunk record that binds to the envelope by hash.
+
+/// Header line of envelope v1 text, without its newline. [`EpisodeEnvelope::to_text`] writes it.
+pub const EPISODE_ENVELOPE_V1_HEADER: &str = "ferromorphic-episode 1";
+/// Header line of envelope v2 text, without its newline.
+pub const EPISODE_ENVELOPE_V2_HEADER: &str = "ferromorphic-episode 2";
+/// The `version` value an envelope v2 record must carry.
+pub const EPISODE_ENVELOPE_V2_VERSION: u32 = 2;
+/// Header line of a chunk binding record, without its newline. Version 1 is the only one.
+pub const CHUNK_BINDING_HEADER: &str = "ferromorphic-chunk-binding 1";
+/// Largest `n_action_steps` [`verify_chunk_binding`] accepts. Ferric's `chunk_size` is 50.
+pub const MAX_ACTION_STEPS: u32 = 50;
+
+const NS_PER_S: u128 = 1_000_000_000;
+const EPISODE_PREFIX: &str = "ferromorphic-episode ";
+const BINDING_PREFIX: &str = "ferromorphic-chunk-binding ";
+const ENVELOPE_V2_KEYS: [&str; 9] = [
+    "version",
+    "epoch",
+    "dt_num_ns",
+    "dt_den",
+    "dt_bits",
+    "period_num_ns",
+    "period_den",
+    "origin_ns",
+    "episode_nonce",
+];
+const CHUNK_BINDING_KEYS: [&str; 9] = [
+    "envelope_sha256",
+    "epoch",
+    "chunk_index",
+    "t0_num_ns",
+    "t0_den",
+    "period_num_ns",
+    "period_den",
+    "n_action_steps",
+    "chunk_sha256",
+];
+
+/// Why an envelope v2 record, a chunk binding record, or a binding check was refused.
+///
+/// Text variants come first, then value variants, then one variant per binding check. No variant
+/// is a rounding fallback: every refusal leaves the caller's state untouched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EpisodeError {
+    /// The first line names this record kind at a version this crate does not parse.
+    UnknownVersion,
+    /// The first line is not a header of this record kind at all.
+    UnknownHeader,
+    /// The `version` line disagrees with the version named by the header.
+    VersionMismatch,
+    /// The text is not terminated by exactly one `\n`.
+    MissingNewline,
+    /// Bytes follow the last canonical line.
+    TrailingBytes,
+    /// A line is not `key value`, or its key is not one of the record's keys.
+    UnknownLine,
+    /// A canonical line is absent.
+    MissingLine,
+    /// A canonical line appears twice.
+    DuplicateLine,
+    /// Every canonical line is present, but not in header order.
+    ReorderedLine,
+    /// A decimal value is empty, signed, has a non-canonical leading zero, or a non-digit byte.
+    BadDecimal,
+    /// A hex value has the wrong length or a byte outside `0-9a-f`. Uppercase is refused.
+    BadHex,
+    /// A value or an intermediate product does not fit its integer type. Nothing wraps.
+    Overflow,
+    /// A rational has denominator zero.
+    ZeroDenominator,
+    /// A duration (`dt` or a period) has numerator zero.
+    ZeroDuration,
+    /// A rational is not in lowest terms, so equal times would not have equal bytes.
+    NotReduced {
+        /// Numerator as given, nanoseconds.
+        num_ns: u64,
+        /// Denominator as given.
+        den: u64,
+    },
+    /// The `dt_bits` line is not the round-to-nearest-even `f64` of `dt_num_ns / dt_den` ns.
+    DtBitsMismatch {
+        /// Bits computed by [`rne_f64_seconds`].
+        expected: u64,
+        /// Bits the record carried.
+        got: u64,
+    },
+    /// `period / dt` is not a positive integer.
+    PeriodNotMultipleOfDt,
+    /// The binding's `envelope_sha256` is not the SHA-256 of the envelope's canonical text.
+    EnvelopeHashMismatch,
+    /// The binding's epoch is not the envelope's.
+    EpochMismatch {
+        /// Epoch on the binding.
+        binding: u64,
+        /// Epoch on the envelope.
+        envelope: u64,
+    },
+    /// The binding's period is not the envelope's period.
+    PeriodNotEnvelope,
+    /// The binding's period is not the period decoded from the chunk.
+    PeriodNotChunk,
+    /// The binding's `t0` is not the `t0` decoded from the chunk.
+    T0NotChunk,
+    /// The binding's `n_action_steps` is not the count decoded from the chunk.
+    StepsNotChunk {
+        /// Count on the binding.
+        binding: u32,
+        /// Count decoded from the chunk.
+        chunk: u32,
+    },
+    /// `n_action_steps` is zero. A binding that executes nothing is not accepted.
+    NoActionSteps,
+    /// `n_action_steps` is above [`MAX_ACTION_STEPS`].
+    TooManyActionSteps {
+        /// Count on the binding.
+        n: u32,
+    },
+    /// `t0` is not `origin_ns + m * period` for an integer `m >= 0`.
+    OffGrid,
+    /// `chunk_index` is not strictly greater than the previous accepted one.
+    ChunkIndexNotIncreasing {
+        /// Previous accepted index.
+        previous: u64,
+        /// Index on this binding.
+        got: u64,
+    },
+    /// `t0` is earlier than the previous accepted `t0`.
+    Late,
+    /// The previous accepted state names a different envelope hash or epoch.
+    ForeignPrevious,
+}
+
+impl core::fmt::Display for EpisodeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::UnknownVersion => f.write_str("the header names a version this crate does not parse"),
+            Self::UnknownHeader => f.write_str("the first line is not a header of this record kind"),
+            Self::VersionMismatch => f.write_str("the version line disagrees with the header"),
+            Self::MissingNewline => f.write_str("the record does not end with a newline"),
+            Self::TrailingBytes => f.write_str("bytes follow the last canonical line"),
+            Self::UnknownLine => f.write_str("a line is not one of the record's keys"),
+            Self::MissingLine => f.write_str("a canonical line is missing"),
+            Self::DuplicateLine => f.write_str("a canonical line is repeated"),
+            Self::ReorderedLine => f.write_str("the canonical lines are out of order"),
+            Self::BadDecimal => f.write_str("a decimal value is not canonical"),
+            Self::BadHex => f.write_str("a hex value is not canonical lowercase hex"),
+            Self::Overflow => f.write_str("an integer value or product overflows"),
+            Self::ZeroDenominator => f.write_str("a rational has denominator zero"),
+            Self::ZeroDuration => f.write_str("a duration has numerator zero"),
+            Self::NotReduced { num_ns, den } => write!(f, "{num_ns}/{den} is not in lowest terms"),
+            Self::DtBitsMismatch { expected, got } => {
+                write!(f, "dt_bits {got:016x} are not the nearest-even f64 {expected:016x}")
+            }
+            Self::PeriodNotMultipleOfDt => f.write_str("period / dt is not a positive integer"),
+            Self::EnvelopeHashMismatch => f.write_str("envelope_sha256 is not the envelope's hash"),
+            Self::EpochMismatch { binding, envelope } => {
+                write!(f, "binding epoch {binding} is not envelope epoch {envelope}")
+            }
+            Self::PeriodNotEnvelope => f.write_str("the binding period is not the envelope period"),
+            Self::PeriodNotChunk => f.write_str("the binding period is not the chunk period"),
+            Self::T0NotChunk => f.write_str("the binding t0 is not the chunk t0"),
+            Self::StepsNotChunk { binding, chunk } => {
+                write!(f, "binding n_action_steps {binding} is not chunk n {chunk}")
+            }
+            Self::NoActionSteps => f.write_str("n_action_steps is zero"),
+            Self::TooManyActionSteps { n } => write!(f, "n_action_steps {n} is above {MAX_ACTION_STEPS}"),
+            Self::OffGrid => f.write_str("t0 is not origin plus a whole number of periods"),
+            Self::ChunkIndexNotIncreasing { previous, got } => {
+                write!(f, "chunk_index {got} is not above the previous {previous}")
+            }
+            Self::Late => f.write_str("t0 is earlier than the previous accepted t0"),
+            Self::ForeignPrevious => f.write_str("the previous state belongs to another episode"),
+        }
+    }
+}
+
+impl std::error::Error for EpisodeError {}
+
+/// A time in nanoseconds as a reduced fraction `num_ns / den`.
+///
+/// The invariant is `den > 0` and `gcd(num_ns, den) == 1`, so two equal times always have equal
+/// fields, equal text, and equal hashes. Zero is only `0/1`. Durations additionally need
+/// `num_ns > 0`, which the envelope and the binding check. Arithmetic on these values is done in
+/// checked `u128`, never in `f64`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct NsRational {
+    num_ns: u64,
+    den: u64,
+}
+
+impl NsRational {
+    /// Accept `num_ns / den` only when it is already in lowest terms.
+    ///
+    /// # Errors
+    ///
+    /// [`EpisodeError::ZeroDenominator`] when `den == 0`. [`EpisodeError::NotReduced`] when
+    /// `gcd(num_ns, den) != 1`, which includes `0/den` for any `den > 1`.
+    pub fn try_new(num_ns: u64, den: u64) -> Result<Self, EpisodeError> {
+        if den == 0 {
+            return Err(EpisodeError::ZeroDenominator);
+        }
+        if gcd(num_ns, den) != 1 {
+            return Err(EpisodeError::NotReduced { num_ns, den });
+        }
+        Ok(Self { num_ns, den })
+    }
+
+    /// A whole number of nanoseconds, `ns / 1`. Always reduced.
+    #[must_use]
+    pub fn from_ns(ns: u64) -> Self {
+        Self { num_ns: ns, den: 1 }
+    }
+
+    /// Numerator, nanoseconds.
+    #[must_use]
+    pub fn num_ns(self) -> u64 {
+        self.num_ns
+    }
+
+    /// Denominator, at least 1.
+    #[must_use]
+    pub fn den(self) -> u64 {
+        self.den
+    }
+}
+
+fn gcd(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+fn mul_u128(a: u128, b: u128) -> Result<u128, EpisodeError> {
+    a.checked_mul(b).ok_or(EpisodeError::Overflow)
+}
+
+/// `left < right` for two rationals, by cross-multiplication in checked `u128`.
+fn rational_lt(left: NsRational, right: NsRational) -> Result<bool, EpisodeError> {
+    let l = mul_u128(u128::from(left.num_ns), u128::from(right.den))?;
+    let r = mul_u128(u128::from(right.num_ns), u128::from(left.den))?;
+    Ok(l < r)
+}
+
+/// The `f64` bit pattern of `num_ns / (den * 10^9)` seconds, rounded ONCE to nearest, ties to even.
+///
+/// The quotient is computed by exact binary long division in `u128`: the integer part, then one
+/// fraction bit per doubling of the remainder, until 53 significant bits and a round bit are known.
+/// Every bit after that, and any non-zero remainder, is the sticky bit. Nothing passes through an
+/// `f64` division, so there is no second rounding. For `1/600` s (`5000000/3` ns) the result is
+/// the bits of `1.0 / 600.0`, `0x3f5b4e81b4e81b4f`.
+///
+/// Every input in the domain is a normal `f64`: the value lies between `2^-94` and `2^35`.
+/// This is the routine for an envelope's `dt_bits` and for a plant timestep stated as a rational.
+///
+/// # Errors
+///
+/// [`EpisodeError::ZeroDenominator`] when `den == 0`. [`EpisodeError::ZeroDuration`] when
+/// `num_ns == 0`. [`EpisodeError::Overflow`] only if a checked product failed, which the bounds
+/// above rule out.
+pub fn rne_f64_seconds(num_ns: u64, den: u64) -> Result<u64, EpisodeError> {
+    if den == 0 {
+        return Err(EpisodeError::ZeroDenominator);
+    }
+    if num_ns == 0 {
+        return Err(EpisodeError::ZeroDuration);
+    }
+    let d = mul_u128(u128::from(den), NS_PER_S)?;
+    rne_f64_ratio(u128::from(num_ns), d)
+}
+
+/// Round-to-nearest-even `f64` bits of `n / d` for `n > 0` and `0 < d <= 2^127`.
+///
+/// Any such quotient lies in `[2^-127, 2^128)`, inside the normal `f64` range, so no subnormal or
+/// infinite case exists here.
+fn rne_f64_ratio(n: u128, d: u128) -> Result<u64, EpisodeError> {
+    if n == 0 || d == 0 || d > 1u128 << 127 {
+        return Err(EpisodeError::Overflow);
+    }
+    let int = n / d;
+    let mut rem = n % d;
+    let mut sig = Significand::default();
+    let mut exp: i32;
+    if int > 0 {
+        let len = 128 - int.leading_zeros();
+        exp = i32::try_from(len).map_err(|_| EpisodeError::Overflow)? - 1;
+        for i in (0..len).rev() {
+            sig.push((int >> i) & 1 == 1);
+        }
+    } else {
+        exp = 0;
+        loop {
+            exp -= 1;
+            rem = mul_u128(rem, 2)?;
+            if rem >= d {
+                rem -= d;
+                sig.push(true);
+                break;
+            }
+        }
+    }
+    while sig.guard.is_none() {
+        rem = mul_u128(rem, 2)?;
+        let bit = rem >= d;
+        if bit {
+            rem -= d;
+        }
+        sig.push(bit);
+    }
+    let sticky = sig.sticky || rem != 0;
+    let mut mant = sig.mant;
+    if sig.guard == Some(true) && (sticky || mant & 1 == 1) {
+        mant += 1;
+        if mant == 1u64 << 53 {
+            mant >>= 1;
+            exp += 1;
+        }
+    }
+    let biased = u64::try_from(exp + 1023).map_err(|_| EpisodeError::Overflow)?;
+    Ok((biased << 52) | (mant & ((1u64 << 52) - 1)))
+}
+
+/// The leading 53 bits of a binary expansion, then the round bit, then the OR of the rest.
+#[derive(Default)]
+struct Significand {
+    mant: u64,
+    taken: u32,
+    guard: Option<bool>,
+    sticky: bool,
+}
+
+impl Significand {
+    fn push(&mut self, bit: bool) {
+        if self.taken < 53 {
+            self.mant = (self.mant << 1) | u64::from(bit);
+            self.taken += 1;
+        } else if self.guard.is_none() {
+            self.guard = Some(bit);
+        } else {
+            self.sticky |= bit;
+        }
+    }
+}
+
+/// `period / dt` as a whole number of neural steps, computed exactly.
+///
+/// The ratio is `period_num_ns * dt_den / (period_den * dt_num_ns)` in checked `u128`. It must
+/// divide with no remainder and be at least 1. `100000000/3` over `5000000/3` is 20.
+///
+/// # Errors
+///
+/// [`EpisodeError::ZeroDuration`] when either numerator is zero.
+/// [`EpisodeError::PeriodNotMultipleOfDt`] when the division leaves a remainder, which includes a
+/// period shorter than `dt`. [`EpisodeError::Overflow`] when the quotient does not fit in `u64`.
+pub fn steps_per_action(period: NsRational, dt: NsRational) -> Result<u64, EpisodeError> {
+    if period.num_ns == 0 || dt.num_ns == 0 {
+        return Err(EpisodeError::ZeroDuration);
+    }
+    let num = mul_u128(u128::from(period.num_ns), u128::from(dt.den))?;
+    let den = mul_u128(u128::from(period.den), u128::from(dt.num_ns))?;
+    if num % den != 0 {
+        return Err(EpisodeError::PeriodNotMultipleOfDt);
+    }
+    u64::try_from(num / den).map_err(|_| EpisodeError::Overflow)
+}
+
+/// Envelope v2: one episode's clock with `dt` and the period as exact rationals.
+///
+/// Fields are private and the constructor derives `dt_bits` with [`rne_f64_seconds`] and
+/// `steps_per_action` with [`steps_per_action`], so a value of this type always satisfies both
+/// rules. `episode_nonce` is an input: this crate never reads OS randomness or a clock to make one,
+/// so the same inputs give the same text, and a fresh nonce from the harness gives a fresh hash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EpisodeEnvelopeV2 {
+    epoch: u64,
+    dt: NsRational,
+    dt_bits: u64,
+    period: NsRational,
+    origin_ns: u64,
+    episode_nonce: [u8; 32],
+    steps_per_action: u64,
+}
+
+impl EpisodeEnvelopeV2 {
+    /// Build a version-2 envelope.
+    ///
+    /// # Errors
+    ///
+    /// [`EpisodeError::ZeroDuration`] when `dt` or `period` is zero.
+    /// [`EpisodeError::PeriodNotMultipleOfDt`] or [`EpisodeError::Overflow`] from
+    /// [`steps_per_action`].
+    pub fn try_new(
+        epoch: u64,
+        dt: NsRational,
+        period: NsRational,
+        origin_ns: u64,
+        episode_nonce: [u8; 32],
+    ) -> Result<Self, EpisodeError> {
+        let dt_bits = rne_f64_seconds(dt.num_ns, dt.den)?;
+        let steps_per_action = steps_per_action(period, dt)?;
+        Ok(Self { epoch, dt, dt_bits, period, origin_ns, episode_nonce, steps_per_action })
+    }
+
+    /// Envelope version, always [`EPISODE_ENVELOPE_V2_VERSION`].
+    #[must_use]
+    pub fn version(&self) -> u32 {
+        EPISODE_ENVELOPE_V2_VERSION
+    }
+    /// Episode identity.
+    #[must_use]
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+    /// Neural step, nanoseconds as a reduced rational.
+    #[must_use]
+    pub fn dt(&self) -> NsRational {
+        self.dt
+    }
+    /// Bits of the one nearest-even `f64` of `dt` in seconds.
+    #[must_use]
+    pub fn dt_bits(&self) -> u64 {
+        self.dt_bits
+    }
+    /// `f64::from_bits(dt_bits)`, the value a [`Sim`] must be built with.
+    #[must_use]
+    pub fn dt_seconds(&self) -> f64 {
+        f64::from_bits(self.dt_bits)
+    }
+    /// Action period, nanoseconds as a reduced rational.
+    #[must_use]
+    pub fn period(&self) -> NsRational {
+        self.period
+    }
+    /// Nanosecond stamp of step 0. An integer.
+    #[must_use]
+    pub fn origin_ns(&self) -> u64 {
+        self.origin_ns
+    }
+    /// The 32-byte episode nonce supplied by the caller.
+    #[must_use]
+    pub fn episode_nonce(&self) -> [u8; 32] {
+        self.episode_nonce
+    }
+    /// Neural steps per action period, the exact integer `period / dt`.
+    #[must_use]
+    pub fn steps_per_action(&self) -> u64 {
+        self.steps_per_action
+    }
+
+    /// Canonical text: the header `ferromorphic-episode 2`, then one `key value` line each for
+    /// `version`, `epoch`, `dt_num_ns`, `dt_den`, `dt_bits` (16 lowercase hex digits),
+    /// `period_num_ns`, `period_den`, `origin_ns` and `episode_nonce` (64 lowercase hex digits),
+    /// in that order, every line ending in `\n`.
+    #[must_use]
+    pub fn to_text(&self) -> String {
+        format!(
+            "{EPISODE_ENVELOPE_V2_HEADER}\nversion {}\nepoch {}\ndt_num_ns {}\ndt_den {}\ndt_bits {:016x}\nperiod_num_ns {}\nperiod_den {}\norigin_ns {}\nepisode_nonce {}\n",
+            EPISODE_ENVELOPE_V2_VERSION,
+            self.epoch,
+            self.dt.num_ns,
+            self.dt.den,
+            self.dt_bits,
+            self.period.num_ns,
+            self.period.den,
+            self.origin_ns,
+            hex_lower(&self.episode_nonce)
+        )
+    }
+
+    /// SHA-256 of [`EpisodeEnvelopeV2::to_text`], the value a chunk binding carries.
+    #[must_use]
+    pub fn sha256(&self) -> [u8; 32] {
+        crate::reservoir::sha256(self.to_text().as_bytes())
+    }
+
+    /// Parse the canonical text and rebuild it through [`EpisodeEnvelopeV2::try_new`].
+    ///
+    /// The parser is strict. A record it accepts re-emits the same bytes from `to_text`.
+    ///
+    /// # Errors
+    ///
+    /// Text: [`EpisodeError::UnknownVersion`], [`EpisodeError::UnknownHeader`],
+    /// [`EpisodeError::MissingNewline`], [`EpisodeError::TrailingBytes`],
+    /// [`EpisodeError::UnknownLine`], [`EpisodeError::MissingLine`],
+    /// [`EpisodeError::DuplicateLine`], [`EpisodeError::ReorderedLine`].
+    /// Values: [`EpisodeError::VersionMismatch`], [`EpisodeError::BadDecimal`],
+    /// [`EpisodeError::BadHex`], [`EpisodeError::Overflow`], [`EpisodeError::ZeroDenominator`],
+    /// [`EpisodeError::NotReduced`], [`EpisodeError::DtBitsMismatch`], and the variants of
+    /// [`EpisodeEnvelopeV2::try_new`].
+    pub fn from_text(text: &str) -> Result<Self, EpisodeError> {
+        let v = parse_record(text, EPISODE_ENVELOPE_V2_HEADER, EPISODE_PREFIX, &ENVELOPE_V2_KEYS)?;
+        let version = u32::try_from(parse_decimal(v[0])?).map_err(|_| EpisodeError::Overflow)?;
+        if version != EPISODE_ENVELOPE_V2_VERSION {
+            return Err(EpisodeError::VersionMismatch);
+        }
+        let epoch = parse_decimal(v[1])?;
+        let dt = NsRational::try_new(parse_decimal(v[2])?, parse_decimal(v[3])?)?;
+        let dt_bits = parse_hex_u64(v[4])?;
+        let period = NsRational::try_new(parse_decimal(v[5])?, parse_decimal(v[6])?)?;
+        let origin_ns = parse_decimal(v[7])?;
+        let episode_nonce = parse_hex_32(v[8])?;
+        let envelope = Self::try_new(epoch, dt, period, origin_ns, episode_nonce)?;
+        if envelope.dt_bits != dt_bits {
+            return Err(EpisodeError::DtBitsMismatch { expected: envelope.dt_bits, got: dt_bits });
+        }
+        Ok(envelope)
+    }
+}
+
+/// Either envelope version, chosen by the header line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EpisodeRecord {
+    /// `ferromorphic-episode 1`, parsed by [`EpisodeEnvelope::from_text`] unchanged.
+    V1(EpisodeEnvelope),
+    /// `ferromorphic-episode 2`, parsed by [`EpisodeEnvelopeV2::from_text`].
+    V2(EpisodeEnvelopeV2),
+}
+
+/// Why [`EpisodeRecord::from_text`] refused a record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EpisodeRecordError {
+    /// The first line, up to the first `\n`, is neither envelope header.
+    UnknownHeader,
+    /// The v1 parser refused the record.
+    V1(TimebaseError),
+    /// The v2 parser refused the record.
+    V2(EpisodeError),
+}
+
+impl core::fmt::Display for EpisodeRecordError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::UnknownHeader => f.write_str("the first line is not an episode envelope header"),
+            Self::V1(e) => write!(f, "envelope v1: {e}"),
+            Self::V2(e) => write!(f, "envelope v2: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for EpisodeRecordError {}
+
+impl EpisodeRecord {
+    /// Route by the exact first line: `ferromorphic-episode 1` to the v1 parser and
+    /// `ferromorphic-episode 2` to the v2 parser. No other first line is parsed.
+    ///
+    /// # Errors
+    ///
+    /// [`EpisodeRecordError::UnknownHeader`] for any other first line, otherwise the parser's own
+    /// error wrapped in [`EpisodeRecordError::V1`] or [`EpisodeRecordError::V2`].
+    pub fn from_text(text: &str) -> Result<Self, EpisodeRecordError> {
+        let header = text.split('\n').next().unwrap_or("");
+        if header == EPISODE_ENVELOPE_V1_HEADER {
+            EpisodeEnvelope::from_text(text).map(Self::V1).map_err(EpisodeRecordError::V1)
+        } else if header == EPISODE_ENVELOPE_V2_HEADER {
+            EpisodeEnvelopeV2::from_text(text).map(Self::V2).map_err(EpisodeRecordError::V2)
+        } else {
+            Err(EpisodeRecordError::UnknownHeader)
+        }
+    }
+
+    /// The canonical text of whichever version this is.
+    #[must_use]
+    pub fn to_text(&self) -> String {
+        match self {
+            Self::V1(e) => e.to_text(),
+            Self::V2(e) => e.to_text(),
+        }
+    }
+}
+
+/// `ferromorphic-chunk-binding 1`: one action chunk bound to one envelope v2 by hash.
+///
+/// The chain runs one way. The binding names the envelope's SHA-256, the envelope names no chunk.
+/// `chunk_sha256` is Ferric's `digest_sha256`, SHA-256 over the full canonical chunk bytes as
+/// emitted, header included. This crate does not link Ferric and does not decode a chunk here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChunkBinding {
+    envelope_sha256: [u8; 32],
+    epoch: u64,
+    chunk_index: u64,
+    t0: NsRational,
+    period: NsRational,
+    n_action_steps: u32,
+    chunk_sha256: [u8; 32],
+}
+
+impl ChunkBinding {
+    /// Build a binding record. Only the record's own shape is checked here, so
+    /// [`verify_chunk_binding`] is where every agreement rule is refused.
+    ///
+    /// # Errors
+    ///
+    /// [`EpisodeError::ZeroDuration`] when the period is zero.
+    pub fn try_new(
+        envelope_sha256: [u8; 32],
+        epoch: u64,
+        chunk_index: u64,
+        t0: NsRational,
+        period: NsRational,
+        n_action_steps: u32,
+        chunk_sha256: [u8; 32],
+    ) -> Result<Self, EpisodeError> {
+        if period.num_ns == 0 {
+            return Err(EpisodeError::ZeroDuration);
+        }
+        Ok(Self { envelope_sha256, epoch, chunk_index, t0, period, n_action_steps, chunk_sha256 })
+    }
+
+    /// Build a binding whose hash, epoch and period are copied from `envelope`.
+    #[must_use]
+    pub fn for_envelope(
+        envelope: &EpisodeEnvelopeV2,
+        chunk_index: u64,
+        t0: NsRational,
+        n_action_steps: u32,
+        chunk_sha256: [u8; 32],
+    ) -> Self {
+        Self {
+            envelope_sha256: envelope.sha256(),
+            epoch: envelope.epoch,
+            chunk_index,
+            t0,
+            period: envelope.period,
+            n_action_steps,
+            chunk_sha256,
+        }
+    }
+
+    /// SHA-256 of the bound envelope's canonical text.
+    #[must_use]
+    pub fn envelope_sha256(&self) -> [u8; 32] {
+        self.envelope_sha256
+    }
+    /// Episode identity the binding claims.
+    #[must_use]
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+    /// Position of this chunk in the episode. Strictly increasing across accepted bindings.
+    #[must_use]
+    pub fn chunk_index(&self) -> u64 {
+        self.chunk_index
+    }
+    /// Stamp of the chunk's first action, nanoseconds as a reduced rational.
+    #[must_use]
+    pub fn t0(&self) -> NsRational {
+        self.t0
+    }
+    /// Action period the binding claims, nanoseconds as a reduced rational.
+    #[must_use]
+    pub fn period(&self) -> NsRational {
+        self.period
+    }
+    /// Action steps the chunk carries.
+    #[must_use]
+    pub fn n_action_steps(&self) -> u32 {
+        self.n_action_steps
+    }
+    /// Ferric `digest_sha256` of the chunk bytes.
+    #[must_use]
+    pub fn chunk_sha256(&self) -> [u8; 32] {
+        self.chunk_sha256
+    }
+
+    /// Canonical text: the header `ferromorphic-chunk-binding 1`, then `envelope_sha256`,
+    /// `epoch`, `chunk_index`, `t0_num_ns`, `t0_den`, `period_num_ns`, `period_den`,
+    /// `n_action_steps` and `chunk_sha256`, one `key value` line each, every line ending in `\n`.
+    /// Both hashes are 64 lowercase hex digits.
+    #[must_use]
+    pub fn to_text(&self) -> String {
+        format!(
+            "{CHUNK_BINDING_HEADER}\nenvelope_sha256 {}\nepoch {}\nchunk_index {}\nt0_num_ns {}\nt0_den {}\nperiod_num_ns {}\nperiod_den {}\nn_action_steps {}\nchunk_sha256 {}\n",
+            hex_lower(&self.envelope_sha256),
+            self.epoch,
+            self.chunk_index,
+            self.t0.num_ns,
+            self.t0.den,
+            self.period.num_ns,
+            self.period.den,
+            self.n_action_steps,
+            hex_lower(&self.chunk_sha256)
+        )
+    }
+
+    /// SHA-256 of [`ChunkBinding::to_text`], the value a step receipt can carry.
+    #[must_use]
+    pub fn sha256(&self) -> [u8; 32] {
+        crate::reservoir::sha256(self.to_text().as_bytes())
+    }
+
+    /// Parse the canonical text with the same strict rules as [`EpisodeEnvelopeV2::from_text`].
+    ///
+    /// # Errors
+    ///
+    /// The text and value variants listed on [`EpisodeEnvelopeV2::from_text`], except
+    /// [`EpisodeError::VersionMismatch`] and [`EpisodeError::DtBitsMismatch`], which this record
+    /// has no field for. [`EpisodeError::Overflow`] when `n_action_steps` exceeds `u32`.
+    /// [`EpisodeError::ZeroDuration`] when the period is zero.
+    pub fn from_text(text: &str) -> Result<Self, EpisodeError> {
+        let v = parse_record(text, CHUNK_BINDING_HEADER, BINDING_PREFIX, &CHUNK_BINDING_KEYS)?;
+        let envelope_sha256 = parse_hex_32(v[0])?;
+        let epoch = parse_decimal(v[1])?;
+        let chunk_index = parse_decimal(v[2])?;
+        let t0 = NsRational::try_new(parse_decimal(v[3])?, parse_decimal(v[4])?)?;
+        let period = NsRational::try_new(parse_decimal(v[5])?, parse_decimal(v[6])?)?;
+        let n_action_steps = u32::try_from(parse_decimal(v[7])?).map_err(|_| EpisodeError::Overflow)?;
+        let chunk_sha256 = parse_hex_32(v[8])?;
+        Self::try_new(envelope_sha256, epoch, chunk_index, t0, period, n_action_steps, chunk_sha256)
+    }
+}
+
+/// What the receiver decoded from the chunk bytes themselves, for [`verify_chunk_binding`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChunkFacts {
+    /// The chunk's own `t0`, nanoseconds.
+    pub t0: NsRational,
+    /// The chunk's own step period, nanoseconds.
+    pub period: NsRational,
+    /// The chunk's own `n`.
+    pub n_action_steps: u32,
+}
+
+/// The last accepted binding of an episode. Only [`verify_chunk_binding`] makes one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BindingState {
+    envelope_sha256: [u8; 32],
+    epoch: u64,
+    chunk_index: u64,
+    t0: NsRational,
+}
+
+impl BindingState {
+    /// Envelope hash of the accepted binding.
+    #[must_use]
+    pub fn envelope_sha256(&self) -> [u8; 32] {
+        self.envelope_sha256
+    }
+    /// Epoch of the accepted binding.
+    #[must_use]
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+    /// Index of the accepted binding.
+    #[must_use]
+    pub fn chunk_index(&self) -> u64 {
+        self.chunk_index
+    }
+    /// `t0` of the accepted binding.
+    #[must_use]
+    pub fn t0(&self) -> NsRational {
+        self.t0
+    }
+}
+
+/// Check one chunk binding against its envelope, the decoded chunk, and the previous acceptance.
+///
+/// This is a pure function. Nothing is rounded: rationals are compared field by field, which is
+/// exact because both sides are reduced, and the grid test is a cross-multiplication in checked
+/// `u128`. On success it returns the state to pass as `previous` for the next chunk. The checks
+/// run in the order the error variants are listed below, and the first failure is returned.
+///
+/// # Errors
+///
+/// [`EpisodeError::EnvelopeHashMismatch`], [`EpisodeError::EpochMismatch`],
+/// [`EpisodeError::PeriodNotEnvelope`], [`EpisodeError::PeriodNotChunk`],
+/// [`EpisodeError::T0NotChunk`], [`EpisodeError::StepsNotChunk`],
+/// [`EpisodeError::NoActionSteps`], [`EpisodeError::TooManyActionSteps`],
+/// [`EpisodeError::OffGrid`] (which includes a `t0` before the origin),
+/// [`EpisodeError::ForeignPrevious`], [`EpisodeError::ChunkIndexNotIncreasing`],
+/// [`EpisodeError::Late`]. [`EpisodeError::Overflow`] only if a checked product failed.
+pub fn verify_chunk_binding(
+    envelope: &EpisodeEnvelopeV2,
+    binding: &ChunkBinding,
+    chunk: &ChunkFacts,
+    previous: Option<&BindingState>,
+) -> Result<BindingState, EpisodeError> {
+    let envelope_sha256 = envelope.sha256();
+    if binding.envelope_sha256 != envelope_sha256 {
+        return Err(EpisodeError::EnvelopeHashMismatch);
+    }
+    if binding.epoch != envelope.epoch {
+        return Err(EpisodeError::EpochMismatch { binding: binding.epoch, envelope: envelope.epoch });
+    }
+    if binding.period != envelope.period {
+        return Err(EpisodeError::PeriodNotEnvelope);
+    }
+    if binding.period != chunk.period {
+        return Err(EpisodeError::PeriodNotChunk);
+    }
+    if binding.t0 != chunk.t0 {
+        return Err(EpisodeError::T0NotChunk);
+    }
+    if binding.n_action_steps != chunk.n_action_steps {
+        return Err(EpisodeError::StepsNotChunk { binding: binding.n_action_steps, chunk: chunk.n_action_steps });
+    }
+    if binding.n_action_steps == 0 {
+        return Err(EpisodeError::NoActionSteps);
+    }
+    if binding.n_action_steps > MAX_ACTION_STEPS {
+        return Err(EpisodeError::TooManyActionSteps { n: binding.n_action_steps });
+    }
+    require_on_grid(envelope.origin_ns, envelope.period, binding.t0)?;
+    if let Some(prev) = previous {
+        if prev.envelope_sha256 != envelope_sha256 || prev.epoch != binding.epoch {
+            return Err(EpisodeError::ForeignPrevious);
+        }
+        if binding.chunk_index <= prev.chunk_index {
+            return Err(EpisodeError::ChunkIndexNotIncreasing { previous: prev.chunk_index, got: binding.chunk_index });
+        }
+        if rational_lt(binding.t0, prev.t0)? {
+            return Err(EpisodeError::Late);
+        }
+    }
+    Ok(BindingState { envelope_sha256, epoch: binding.epoch, chunk_index: binding.chunk_index, t0: binding.t0 })
+}
+
+/// `t0 == origin_ns + m * period` for an integer `m >= 0`, exactly.
+///
+/// With `t0 = a/b` and `period = p/q`, `m = (a - origin_ns * b) * q / (b * p)`, which must be a
+/// non-negative integer.
+fn require_on_grid(origin_ns: u64, period: NsRational, t0: NsRational) -> Result<(), EpisodeError> {
+    let origin_scaled = mul_u128(u128::from(origin_ns), u128::from(t0.den))?;
+    let a = u128::from(t0.num_ns);
+    if a < origin_scaled {
+        return Err(EpisodeError::OffGrid);
+    }
+    let num = mul_u128(a - origin_scaled, u128::from(period.den))?;
+    let den = mul_u128(u128::from(t0.den), u128::from(period.num_ns))?;
+    if den == 0 || num % den != 0 {
+        return Err(EpisodeError::OffGrid);
+    }
+    Ok(())
+}
+
+/// Split strict `key value` text into its values in `keys` order.
+fn parse_record<'a, const N: usize>(
+    text: &'a str,
+    header: &str,
+    prefix: &str,
+    keys: &[&str; N],
+) -> Result<[&'a str; N], EpisodeError> {
+    if text.is_empty() {
+        return Err(EpisodeError::MissingLine);
+    }
+    let Some(body) = text.strip_suffix('\n') else {
+        return Err(EpisodeError::MissingNewline);
+    };
+    let lines: Vec<&str> = body.split('\n').collect();
+    let first = lines.first().copied().unwrap_or("");
+    if first != header {
+        return Err(if first.starts_with(prefix) {
+            EpisodeError::UnknownVersion
+        } else {
+            EpisodeError::UnknownHeader
+        });
+    }
+    let mut values = [""; N];
+    let mut at = 0usize;
+    for line in &lines[1..] {
+        if at == N {
+            return Err(match line_key(line) {
+                Some(key) if keys.contains(&key) => EpisodeError::DuplicateLine,
+                _ => EpisodeError::TrailingBytes,
+            });
+        }
+        let Some((key, value)) = line.split_once(' ') else {
+            return Err(EpisodeError::UnknownLine);
+        };
+        if key != keys[at] {
+            return Err(if keys[..at].contains(&key) {
+                EpisodeError::DuplicateLine
+            } else if keys[at + 1..].contains(&key) {
+                if lines[1..].iter().any(|l| line_key(l) == Some(keys[at])) {
+                    EpisodeError::ReorderedLine
+                } else {
+                    EpisodeError::MissingLine
+                }
+            } else {
+                EpisodeError::UnknownLine
+            });
+        }
+        values[at] = value;
+        at += 1;
+    }
+    if at != N {
+        return Err(EpisodeError::MissingLine);
+    }
+    Ok(values)
+}
+
+fn line_key(line: &str) -> Option<&str> {
+    line.split_once(' ').map(|(key, _)| key)
+}
+
+/// Canonical unsigned decimal: ASCII digits only, no sign, no leading zero except `0` itself.
+fn parse_decimal(s: &str) -> Result<u64, EpisodeError> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || !bytes.iter().all(u8::is_ascii_digit) || (bytes.len() > 1 && bytes[0] == b'0') {
+        return Err(EpisodeError::BadDecimal);
+    }
+    let mut value = 0u64;
+    for &b in bytes {
+        value = value
+            .checked_mul(10)
+            .and_then(|v| v.checked_add(u64::from(b - b'0')))
+            .ok_or(EpisodeError::Overflow)?;
+    }
+    Ok(value)
+}
+
+fn hex_digit(b: u8) -> Result<u8, EpisodeError> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        _ => Err(EpisodeError::BadHex),
+    }
+}
+
+/// Exactly 16 lowercase hex digits.
+fn parse_hex_u64(s: &str) -> Result<u64, EpisodeError> {
+    let bytes = s.as_bytes();
+    if bytes.len() != 16 {
+        return Err(EpisodeError::BadHex);
+    }
+    let mut value = 0u64;
+    for &b in bytes {
+        value = (value << 4) | u64::from(hex_digit(b)?);
+    }
+    Ok(value)
+}
+
+/// Exactly 64 lowercase hex digits.
+fn parse_hex_32(s: &str) -> Result<[u8; 32], EpisodeError> {
+    let bytes = s.as_bytes();
+    if bytes.len() != 64 {
+        return Err(EpisodeError::BadHex);
+    }
+    let mut out = [0u8; 32];
+    for (slot, pair) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
+        *slot = (hex_digit(pair[0])? << 4) | hex_digit(pair[1])?;
+    }
+    Ok(out)
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        s.push(char::from(HEX[usize::from(b >> 4)]));
+        s.push(char::from(HEX[usize::from(b & 15)]));
+    }
+    s
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Mode, Sim, SimError};
@@ -2284,5 +3246,543 @@ mod tests {
             super::EpisodeEnvelope::from_text(&mismatch),
             Err(super::TimebaseError::DtPeriodMismatch { .. })
         ));
+    }
+
+    // Envelope v2 and the chunk binding. Golden texts were generated outside this crate, with
+    // Python `fractions.Fraction` for the rounding and `hashlib` for the hashes.
+
+    use super::{
+        ChunkBinding, ChunkFacts, EpisodeEnvelopeV2, EpisodeError, EpisodeRecord, EpisodeRecordError, NsRational,
+    };
+
+    const GOLDEN_V2_20MS: &str = include_str!("../tools/fixtures/episode-v2-20ms.txt");
+    const GOLDEN_V2_30HZ: &str = include_str!("../tools/fixtures/episode-v2-30hz.txt");
+    const GOLDEN_BINDING_FULL: &str = include_str!("../tools/fixtures/chunk-binding-v1-nonempty.txt");
+    const GOLDEN_BINDING_EMPTY: &str = include_str!("../tools/fixtures/chunk-binding-v1-empty.txt");
+    const GOLDEN_MANIFEST: &str = include_str!("../tools/fixtures/episode-v2-golden.sha256");
+
+    /// The fixed test nonce: bytes `0x00..=0x1f`.
+    const TEST_NONCE: [u8; 32] = {
+        let mut n = [0u8; 32];
+        let mut i = 0;
+        while i < 32 {
+            n[i] = i as u8;
+            i += 1;
+        }
+        n
+    };
+
+    fn rat(num: u64, den: u64) -> NsRational {
+        NsRational::try_new(num, den).unwrap()
+    }
+
+    fn sha_hex(text: &str) -> String {
+        super::hex_lower(&crate::reservoir::sha256(text.as_bytes()))
+    }
+
+    fn manifest(name: &str) -> &'static str {
+        GOLDEN_MANIFEST
+            .lines()
+            .find_map(|l| l.strip_suffix(name).and_then(|h| h.strip_suffix("  ")))
+            .unwrap()
+    }
+
+    fn env_20ms() -> EpisodeEnvelopeV2 {
+        EpisodeEnvelopeV2::try_new(1, rat(2_000_000, 1), rat(20_000_000, 1), 0, TEST_NONCE).unwrap()
+    }
+
+    fn env_30hz() -> EpisodeEnvelopeV2 {
+        EpisodeEnvelopeV2::try_new(1, rat(5_000_000, 3), rat(100_000_000, 3), 0, TEST_NONCE).unwrap()
+    }
+
+    /// `(t0_ns, step_duration_ns, n)` from a Ferric codec v2 body. Test-only, same layout as
+    /// [`super::parse_ferric_v2_steps`].
+    fn ferric_v2_timing(bytes: &[u8]) -> (u64, u64, u32) {
+        let mut at = b"FERRIC-SMOLVLA-CHUNK\0".len() + 4;
+        super::skip_str(bytes, &mut at).unwrap();
+        super::skip_str(bytes, &mut at).unwrap();
+        super::skip_exact(bytes, &mut at, 192).unwrap();
+        super::skip_str(bytes, &mut at).unwrap();
+        let t0 = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+        let step = u64::from_le_bytes(bytes[at + 8..at + 16].try_into().unwrap());
+        at += 16;
+        (t0, step, super::read_u32(bytes, &mut at).unwrap())
+    }
+
+    fn facts_from_ferric(bytes: &[u8]) -> ChunkFacts {
+        let (t0, step, n) = ferric_v2_timing(bytes);
+        ChunkFacts { t0: NsRational::from_ns(t0), period: NsRational::from_ns(step), n_action_steps: n }
+    }
+
+    fn next_u64(rng: &mut crate::rng::Rng) -> u64 {
+        (u64::from(rng.next_u32()) << 32) | u64::from(rng.next_u32())
+    }
+
+    #[test]
+    fn a_v1_envelope_still_reproduces_the_downstream_hash() {
+        let period = 2_000_000u64;
+        let dt_bits = super::nominal_seconds(period).unwrap().to_bits();
+        let v1 = super::EpisodeEnvelope::try_new(1, 1, dt_bits, period, 0).unwrap();
+        let text = v1.to_text();
+        assert_eq!(
+            text,
+            "ferromorphic-episode 1\nversion 1\nepoch 1\ndt_bits 3f60624dd2f1a9fc\nperiod_ns 2000000\norigin_ns 0\n"
+        );
+        assert_eq!(sha_hex(&text), "170e9795fc32875de5a6f6a531e5efd51760b73013e2b1b4fc5e9ab7d4f8091a");
+        assert_eq!(EpisodeRecord::from_text(&text), Ok(EpisodeRecord::V1(v1)));
+        assert_eq!(EpisodeRecord::V1(v1).to_text(), text);
+        // The v1 path is the forward product and the v2 path is one exact rounding. At 2 ms they agree.
+        assert_eq!(super::rne_f64_seconds(2_000_000, 1), Ok(dt_bits));
+    }
+
+    #[test]
+    fn the_in_crate_sha256_meets_the_fips_180_4_vectors() {
+        let hex = |data: &[u8]| super::hex_lower(&crate::reservoir::sha256(data));
+        assert_eq!(hex(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assert_eq!(hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(
+            hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        assert_eq!(
+            hex(&vec![b'a'; 1_000_000]),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+    }
+
+    #[test]
+    fn rne_seconds_is_one_nearest_even_rounding_of_the_exact_rational() {
+        let rne = super::rne_f64_seconds;
+        assert_eq!(rne(5_000_000, 3), Ok((1.0_f64 / 600.0).to_bits()));
+        assert_eq!(rne(5_000_000, 3), Ok(0x3f5b4e81b4e81b4f));
+        assert_eq!(rne(2_000_000, 1), Ok(0.002_f64.to_bits()));
+        assert_eq!(rne(2_000_000, 1), Ok(0x3f60624dd2f1a9fc));
+        assert_eq!(rne(100_000_000, 3), Ok((1.0_f64 / 30.0).to_bits()));
+        assert_eq!(rne(100_000_000, 3), Ok(0x3fa1111111111111));
+        assert_eq!(rne(20_000_000, 1), Ok(0x3f947ae147ae147b));
+        assert_eq!(rne(1_953_125, 1), Ok(0x3f60000000000000), "2^-9 s is exact");
+        assert_eq!(rne(1_000_000_000, 1), Ok(1.0_f64.to_bits()));
+        assert_eq!(rne(u64::MAX, 1), Ok(0x42112e0be826d695));
+        assert_eq!(rne(1, u64::MAX), Ok(0x3a112e0be826d695));
+        assert_eq!(rne(0, 1), Err(EpisodeError::ZeroDuration));
+        assert_eq!(rne(1, 0), Err(EpisodeError::ZeroDenominator));
+        // Ties and near-ties. Every u64 input is either exact in 44 bits or not dyadic at all, so
+        // an exact tie cannot reach the public routine; the shared core is pinned directly.
+        let ratio = super::rne_f64_ratio;
+        let t = 1u128 << 53;
+        assert_eq!(ratio(t + 1, t), Ok(0x3ff0000000000000), "tie to the even 1.0");
+        assert_eq!(ratio(t + 3, t), Ok(0x3ff0000000000002), "tie to the even 1 + 2^-51");
+        assert_eq!(ratio((t + 1) * (1 << 20) + 1, t << 20), Ok(0x3ff0000000000001), "just above a tie");
+        assert_eq!(ratio((t + 1) * (1 << 20) - 1, t << 20), Ok(0x3ff0000000000000), "just below a tie");
+        assert_eq!(ratio(2 * t - 1, t), Ok(0x4000000000000000), "rounding carries into the exponent");
+        assert_eq!(ratio(3, 1), Ok(3.0_f64.to_bits()));
+        assert_eq!(ratio((1 << 55) + 5, 1), Ok(0x4360000000000001), "a set bit past the round bit is sticky");
+        assert_eq!(ratio((1 << 55) + 4, 1), Ok(0x4360000000000000), "an integer-part tie goes to even");
+        assert_eq!(ratio(1, 1u128 << 127), Ok(0x3800000000000000));
+        assert_eq!(ratio(u128::MAX, 1), Ok(0x47f0000000000000));
+        assert_eq!(ratio(0, 1), Err(EpisodeError::Overflow));
+        assert_eq!(ratio(1, (1u128 << 127) + 1), Err(EpisodeError::Overflow));
+    }
+
+    /// Where both operands are exact `f64` integers, one IEEE division is itself correctly
+    /// rounded, so it is an independent oracle on that sub-domain.
+    #[test]
+    fn rne_seconds_matches_one_ieee_division_where_that_division_is_exact() {
+        let mut rng = crate::rng::Rng::new(0x5eed_0002);
+        for i in 0..20_000 {
+            let num = (next_u64(&mut rng) >> (11 + (i % 40))).max(1);
+            let den = 1 + next_u64(&mut rng) % 9_007_199;
+            let oracle = (num as f64 / (den * 1_000_000_000) as f64).to_bits();
+            assert_eq!(super::rne_f64_seconds(num, den), Ok(oracle), "{num}/{den}");
+        }
+    }
+
+    #[test]
+    fn rationals_are_reduced_or_refused() {
+        assert_eq!(NsRational::try_new(10, 4), Err(EpisodeError::NotReduced { num_ns: 10, den: 4 }));
+        assert_eq!(NsRational::try_new(0, 2), Err(EpisodeError::NotReduced { num_ns: 0, den: 2 }));
+        assert_eq!(NsRational::try_new(1, 0), Err(EpisodeError::ZeroDenominator));
+        assert_eq!(NsRational::try_new(0, 0), Err(EpisodeError::ZeroDenominator));
+        let zero = NsRational::try_new(0, 1).unwrap();
+        assert_eq!((zero.num_ns(), zero.den()), (0, 1));
+        assert_eq!(NsRational::from_ns(7), rat(7, 1));
+        assert_eq!((rat(100_000_000, 3).num_ns(), rat(100_000_000, 3).den()), (100_000_000, 3));
+        assert_eq!(super::rational_lt(rat(1, 3), rat(1, 2)), Ok(true));
+        assert_eq!(super::rational_lt(rat(1, 2), rat(1, 3)), Ok(false));
+        assert_eq!(super::rational_lt(rat(1, 2), rat(1, 2)), Ok(false));
+        assert_eq!(super::rational_lt(rat(u64::MAX, 1), rat(u64::MAX - 1, u64::MAX)), Ok(false));
+    }
+
+    #[test]
+    fn steps_per_action_is_an_exact_integer_or_refused() {
+        let spa = super::steps_per_action;
+        assert_eq!(spa(rat(100_000_000, 3), rat(5_000_000, 3)), Ok(20));
+        assert_eq!(spa(rat(20_000_000, 1), rat(2_000_000, 1)), Ok(10));
+        assert_eq!(spa(rat(5_000_000, 3), rat(5_000_000, 3)), Ok(1));
+        assert_eq!(spa(rat(100_000_000, 3), rat(2_000_000, 1)), Err(EpisodeError::PeriodNotMultipleOfDt));
+        assert_eq!(spa(rat(1, 1), rat(2, 1)), Err(EpisodeError::PeriodNotMultipleOfDt));
+        assert_eq!(spa(rat(0, 1), rat(2, 1)), Err(EpisodeError::ZeroDuration));
+        assert_eq!(spa(rat(2, 1), rat(0, 1)), Err(EpisodeError::ZeroDuration));
+        assert_eq!(spa(rat(u64::MAX, 1), rat(1, u64::MAX)), Err(EpisodeError::Overflow));
+        assert_eq!(spa(rat(u64::MAX, 1), rat(1, 1)), Ok(u64::MAX));
+        assert_eq!(
+            EpisodeEnvelopeV2::try_new(0, rat(0, 1), rat(1, 1), 0, TEST_NONCE),
+            Err(EpisodeError::ZeroDuration)
+        );
+        assert_eq!(
+            EpisodeEnvelopeV2::try_new(0, rat(2_000_000, 1), rat(100_000_000, 3), 0, TEST_NONCE),
+            Err(EpisodeError::PeriodNotMultipleOfDt)
+        );
+    }
+
+    #[test]
+    fn the_golden_v2_envelopes_are_pinned() {
+        let e20 = env_20ms();
+        assert_eq!(e20.to_text(), GOLDEN_V2_20MS);
+        assert_eq!(sha_hex(GOLDEN_V2_20MS), "dd525f577974d4065d04cb546a1d9636d1006bce40049f630d1275a4448510d3");
+        assert_eq!(sha_hex(GOLDEN_V2_20MS), manifest("episode-v2-20ms.txt"));
+        assert_eq!(super::hex_lower(&e20.sha256()), manifest("episode-v2-20ms.txt"));
+        assert_eq!(e20.steps_per_action(), 10);
+        assert_eq!(e20.dt_seconds(), 0.002);
+        let e30 = env_30hz();
+        assert_eq!(e30.to_text(), GOLDEN_V2_30HZ);
+        assert_eq!(sha_hex(GOLDEN_V2_30HZ), "4463c0471d8d4bb0451d3170e9a9dcd337662679225639345427f450b380b6ba");
+        assert_eq!(sha_hex(GOLDEN_V2_30HZ), manifest("episode-v2-30hz.txt"));
+        assert_eq!(e30.steps_per_action(), 20);
+        assert_eq!(e30.dt_bits(), 0x3f5b4e81b4e81b4f);
+        assert_eq!(e30.dt_seconds(), 1.0 / 600.0);
+        assert_eq!(e30.version(), 2);
+        assert_eq!((e30.epoch(), e30.origin_ns(), e30.episode_nonce()), (1, 0, TEST_NONCE));
+        assert_eq!((e30.dt(), e30.period()), (rat(5_000_000, 3), rat(100_000_000, 3)));
+        for (env, text) in [(e20, GOLDEN_V2_20MS), (e30, GOLDEN_V2_30HZ)] {
+            let back = EpisodeEnvelopeV2::from_text(text).unwrap();
+            assert_eq!(back, env);
+            assert_eq!(back.to_text(), text);
+            assert_eq!(EpisodeRecord::from_text(text), Ok(EpisodeRecord::V2(env)));
+            assert_eq!(EpisodeRecord::V2(env).to_text(), text);
+            assert_eq!(super::EpisodeEnvelope::from_text(text), Err(super::TimebaseError::UnknownLine));
+        }
+        let mut other = TEST_NONCE;
+        other[31] ^= 1;
+        let fresh = EpisodeEnvelopeV2::try_new(1, rat(5_000_000, 3), rat(100_000_000, 3), 0, other).unwrap();
+        assert_ne!(fresh.sha256(), e30.sha256(), "a fresh nonce is a fresh episode hash");
+        let v1 = include_str!("../tools/fixtures/episode-v2-20ms.txt").replace("episode 2", "episode 1");
+        assert_eq!(EpisodeEnvelopeV2::from_text(&v1), Err(EpisodeError::UnknownVersion));
+        assert_eq!(EpisodeRecord::from_text("ferromorphic-episode 3\n"), Err(EpisodeRecordError::UnknownHeader));
+        assert_eq!(EpisodeRecord::from_text(""), Err(EpisodeRecordError::UnknownHeader));
+        assert_eq!(
+            EpisodeRecord::from_text("ferromorphic-episode 2\n"),
+            Err(EpisodeRecordError::V2(EpisodeError::MissingLine))
+        );
+        assert_eq!(
+            EpisodeRecord::from_text("ferromorphic-episode 1\n"),
+            Err(EpisodeRecordError::V1(super::TimebaseError::MissingLine))
+        );
+    }
+
+    #[test]
+    fn a_v2_envelope_refuses_every_non_canonical_text() {
+        let g = GOLDEN_V2_30HZ;
+        let parse = EpisodeEnvelopeV2::from_text;
+        let cases: Vec<(String, EpisodeError)> = vec![
+            (g.replace("episode 2\n", "episode 3\n"), EpisodeError::UnknownVersion),
+            (g.replace("ferromorphic-episode 2\n", "ferromorphic-episodes 2\n"), EpisodeError::UnknownHeader),
+            (g.replace("version 2\n", "version 3\n"), EpisodeError::VersionMismatch),
+            (g.replace("version 2\n", "version 4294967298\n"), EpisodeError::Overflow),
+            (g.replace("version 2\n", "version 02\n"), EpisodeError::BadDecimal),
+            (g.replace("epoch 1\n", "epoch +1\n"), EpisodeError::BadDecimal),
+            (g.replace("epoch 1\n", "epoch 01\n"), EpisodeError::BadDecimal),
+            (g.replace("epoch 1\n", "epoch \n"), EpisodeError::BadDecimal),
+            (g.replace("epoch 1\n", "epoch 1 \n"), EpisodeError::BadDecimal),
+            (g.replace("epoch 1\n", "epoch  1\n"), EpisodeError::BadDecimal),
+            (g.replace("epoch 1\n", "epoch -1\n"), EpisodeError::BadDecimal),
+            (g.replace("origin_ns 0\n", "origin_ns 00\n"), EpisodeError::BadDecimal),
+            (g.replace("epoch 1\n", "epoch 18446744073709551616\n"), EpisodeError::Overflow),
+            (g.replace("3f5b4e81b4e81b4f", "3F5B4E81B4E81B4F"), EpisodeError::BadHex),
+            (g.replace("3f5b4e81b4e81b4f", "3f5b4e81b4e81b4"), EpisodeError::BadHex),
+            (g.replace("3f5b4e81b4e81b4f", "3f5b4e81b4e81b4e"), EpisodeError::DtBitsMismatch {
+                expected: 0x3f5b4e81b4e81b4f,
+                got: 0x3f5b4e81b4e81b4e,
+            }),
+            (g.replace("1c1d1e1f\n", "1c1d1e1F\n"), EpisodeError::BadHex),
+            (g.replace("1c1d1e1f\n", "1c1d1e1\n"), EpisodeError::BadHex),
+            (g.replace("1c1d1e1f\n", "1c1d1e1f00\n"), EpisodeError::BadHex),
+            (g.replace("dt_num_ns 5000000\ndt_den 3\n", "dt_num_ns 10000000\ndt_den 6\n"), EpisodeError::NotReduced {
+                num_ns: 10_000_000,
+                den: 6,
+            }),
+            (g.replace("dt_den 3\n", "dt_den 0\n"), EpisodeError::ZeroDenominator),
+            (g.replace("period_num_ns 100000000\nperiod_den 3\n", "period_num_ns 0\nperiod_den 1\n"), EpisodeError::ZeroDuration),
+            (g.replace("period_num_ns 100000000\n", "period_num_ns 100000001\n"), EpisodeError::PeriodNotMultipleOfDt),
+            (g.strip_suffix('\n').unwrap().to_owned(), EpisodeError::MissingNewline),
+            (format!("{g}\n"), EpisodeError::TrailingBytes),
+            (format!("{g}x\n"), EpisodeError::TrailingBytes),
+            (format!("{g}x"), EpisodeError::MissingNewline),
+            (format!("{g}epoch 1\n"), EpisodeError::DuplicateLine),
+            (g.replace("dt_num_ns 5000000\ndt_den 3\n", "dt_den 3\ndt_num_ns 5000000\n"), EpisodeError::ReorderedLine),
+            (g.replace("epoch 1\n", ""), EpisodeError::MissingLine),
+            (g.replace("episode_nonce ", "nonce "), EpisodeError::UnknownLine),
+            (g.replace("epoch 1\n", "epoch 1\nepoch 1\n"), EpisodeError::DuplicateLine),
+            (g.replace("epoch 1\n", "epoch 1\nnote 1\n"), EpisodeError::UnknownLine),
+            (g.replace("epoch 1\n", "epoch\t1\n"), EpisodeError::UnknownLine),
+            (g.replace("epoch 1\n", "\n"), EpisodeError::UnknownLine),
+            (g.replace('\n', "\r\n"), EpisodeError::UnknownVersion),
+            (g.lines().take(5).map(|l| format!("{l}\n")).collect(), EpisodeError::MissingLine),
+            (String::new(), EpisodeError::MissingLine),
+        ];
+        for (text, want) in cases {
+            assert_eq!(parse(&text), Err(want), "{text:?}");
+        }
+        assert!(parse(&g.replace("epoch 1\n", "epoch 18446744073709551615\n")).is_ok());
+        assert!(parse(&g.replace("origin_ns 0\n", "origin_ns 10\n")).is_ok());
+    }
+
+    #[test]
+    fn the_golden_chunk_bindings_are_pinned_and_verified() {
+        let full = include_bytes!("../tools/fixtures/ferric-v2-nonempty.bin");
+        let empty = include_bytes!("../tools/fixtures/ferric-v2-empty.bin");
+        let env = env_20ms();
+        let mut pinned = Vec::new();
+        for (bytes, text, name, n) in [
+            (&full[..], GOLDEN_BINDING_FULL, "chunk-binding-v1-nonempty.txt", 2),
+            (&empty[..], GOLDEN_BINDING_EMPTY, "chunk-binding-v1-empty.txt", 0),
+        ] {
+            let facts = facts_from_ferric(bytes);
+            assert_eq!(facts, ChunkFacts { t0: rat(1_000_000_000, 1), period: rat(20_000_000, 1), n_action_steps: n });
+            let binding = ChunkBinding::for_envelope(&env, 0, facts.t0, n, super::ferric_v2_digest(bytes));
+            assert_eq!(binding.to_text(), text);
+            assert_eq!(sha_hex(text), manifest(name));
+            assert_eq!(super::hex_lower(&binding.sha256()), manifest(name));
+            let back = ChunkBinding::from_text(text).unwrap();
+            assert_eq!(back, binding);
+            assert_eq!(back.to_text(), text);
+            assert_eq!(back.envelope_sha256(), env.sha256());
+            assert_eq!((back.epoch(), back.chunk_index(), back.n_action_steps()), (1, 0, n));
+            assert_eq!((back.t0(), back.period()), (rat(1_000_000_000, 1), rat(20_000_000, 1)));
+            assert_eq!(back.chunk_sha256(), super::ferric_v2_digest(bytes));
+            pinned.push((binding, facts));
+        }
+        assert_eq!(sha_hex(GOLDEN_BINDING_FULL), "a16fe7ec9ff4fc20cbc5971e160ad1b724468bac23681474545be39012f3f174");
+        assert_eq!(sha_hex(GOLDEN_BINDING_EMPTY), "f9c519d86ad155cc57fba372e4e11d3fb62208802b9f013f8b98d14ddf918f60");
+        let state = super::verify_chunk_binding(&env, &pinned[0].0, &pinned[0].1, None).unwrap();
+        assert_eq!(state.envelope_sha256(), env.sha256());
+        assert_eq!((state.epoch(), state.chunk_index(), state.t0()), (1, 0, rat(1_000_000_000, 1)));
+        assert_eq!(
+            super::verify_chunk_binding(&env, &pinned[1].0, &pinned[1].1, None),
+            Err(EpisodeError::NoActionSteps)
+        );
+        let parse = ChunkBinding::from_text;
+        let g = GOLDEN_BINDING_FULL;
+        let cases: Vec<(String, EpisodeError)> = vec![
+            (g.replace("binding 1\n", "binding 2\n"), EpisodeError::UnknownVersion),
+            (g.replace("ferromorphic-chunk-binding 1\n", "ferromorphic-episode 2\n"), EpisodeError::UnknownHeader),
+            (g.replace("dd525f57", "DD525F57"), EpisodeError::BadHex),
+            (g.replace("6d668d7e", "6d668d7"), EpisodeError::BadHex),
+            (g.replace("t0_den 1\n", "t0_den 2\n"), EpisodeError::NotReduced { num_ns: 1_000_000_000, den: 2 }),
+            (g.replace("t0_den 1\n", "t0_den 0\n"), EpisodeError::ZeroDenominator),
+            (g.replace("period_num_ns 20000000\n", "period_num_ns 0\n"), EpisodeError::ZeroDuration),
+            (g.replace("n_action_steps 2\n", "n_action_steps 4294967296\n"), EpisodeError::Overflow),
+            (g.replace("chunk_index 0\n", "chunk_index 00\n"), EpisodeError::BadDecimal),
+            (g.replace("chunk_index 0\n", "chunk_index +0\n"), EpisodeError::BadDecimal),
+            (g.replace("epoch 1\nchunk_index 0\n", "chunk_index 0\nepoch 1\n"), EpisodeError::ReorderedLine),
+            (g.replace("chunk_index 0\n", ""), EpisodeError::MissingLine),
+            (g.replace("epoch 1\n", "epoch 1\nepoch 1\n"), EpisodeError::DuplicateLine),
+            (format!("{g}\n"), EpisodeError::TrailingBytes),
+            (g.strip_suffix('\n').unwrap().to_owned(), EpisodeError::MissingNewline),
+        ];
+        for (text, want) in cases {
+            assert_eq!(parse(&text), Err(want), "{text:?}");
+        }
+        assert_eq!(
+            ChunkBinding::try_new([0; 32], 0, 0, rat(0, 1), rat(0, 1), 1, [0; 32]),
+            Err(EpisodeError::ZeroDuration)
+        );
+    }
+
+    #[test]
+    fn the_binding_verifier_refuses_each_rule_with_its_own_variant() {
+        let env = env_30hz();
+        let verify = super::verify_chunk_binding;
+        let period = env.period();
+        let t0 = rat(1_000_000_000, 1); // m = 30 on the 30 Hz grid from origin 0.
+        let facts = |t0: NsRational, n: u32| ChunkFacts { t0, period, n_action_steps: n };
+        let at = |index: u64, t0: NsRational, n: u32| ChunkBinding::for_envelope(&env, index, t0, n, [7; 32]);
+        let first = verify(&env, &at(0, t0, 50), &facts(t0, 50), None).unwrap();
+        assert_eq!(verify(&env, &at(0, t0, 50), &facts(t0, 50), None), Ok(first), "pure: same inputs, same state");
+
+        let mut nonce = TEST_NONCE;
+        nonce[0] = 0xff;
+        let other = EpisodeEnvelopeV2::try_new(1, env.dt(), period, 0, nonce).unwrap();
+        let foreign = ChunkBinding::for_envelope(&other, 0, t0, 50, [7; 32]);
+        assert_eq!(verify(&env, &foreign, &facts(t0, 50), None), Err(EpisodeError::EnvelopeHashMismatch));
+        let wrong_epoch = ChunkBinding::try_new(env.sha256(), 2, 0, t0, period, 50, [7; 32]).unwrap();
+        assert_eq!(
+            verify(&env, &wrong_epoch, &facts(t0, 50), None),
+            Err(EpisodeError::EpochMismatch { binding: 2, envelope: 1 })
+        );
+        let ms20 = rat(20_000_000, 1);
+        let wrong_period = ChunkBinding::try_new(env.sha256(), 1, 0, t0, ms20, 50, [7; 32]).unwrap();
+        let ms20_facts = ChunkFacts { t0, period: ms20, n_action_steps: 50 };
+        assert_eq!(verify(&env, &wrong_period, &ms20_facts, None), Err(EpisodeError::PeriodNotEnvelope));
+        assert_eq!(verify(&env, &at(0, t0, 50), &ms20_facts, None), Err(EpisodeError::PeriodNotChunk));
+        assert_eq!(
+            verify(&env, &at(0, t0, 50), &facts(rat(1_100_000_000, 1), 50), None),
+            Err(EpisodeError::T0NotChunk)
+        );
+        assert_eq!(
+            verify(&env, &at(0, t0, 50), &facts(t0, 49), None),
+            Err(EpisodeError::StepsNotChunk { binding: 50, chunk: 49 })
+        );
+        assert_eq!(verify(&env, &at(0, t0, 0), &facts(t0, 0), None), Err(EpisodeError::NoActionSteps));
+        assert_eq!(
+            verify(&env, &at(0, t0, 51), &facts(t0, 51), None),
+            Err(EpisodeError::TooManyActionSteps { n: 51 })
+        );
+        assert!(verify(&env, &at(0, t0, 1), &facts(t0, 1), None).is_ok());
+        let half = rat(50_000_000, 3);
+        assert_eq!(verify(&env, &at(0, half, 5), &facts(half, 5), None), Err(EpisodeError::OffGrid));
+        let one = rat(100_000_000, 3);
+        assert!(verify(&env, &at(0, one, 5), &facts(one, 5), None).is_ok());
+        let zero = rat(0, 1);
+        assert!(verify(&env, &at(0, zero, 5), &facts(zero, 5), None).is_ok(), "t0 at the origin is m = 0");
+
+        let shifted = EpisodeEnvelopeV2::try_new(1, env.dt(), period, 5, TEST_NONCE).unwrap();
+        let s_at = |t0: NsRational| ChunkBinding::for_envelope(&shifted, 0, t0, 5, [7; 32]);
+        let s_one = rat(100_000_015, 3);
+        assert!(verify(&shifted, &s_at(s_one), &facts(s_one, 5), None).is_ok());
+        assert!(verify(&shifted, &s_at(rat(5, 1)), &facts(rat(5, 1), 5), None).is_ok());
+        assert_eq!(verify(&shifted, &s_at(rat(4, 1)), &facts(rat(4, 1), 5), None), Err(EpisodeError::OffGrid));
+        assert_eq!(verify(&shifted, &s_at(zero), &facts(zero, 5), None), Err(EpisodeError::OffGrid));
+        assert_eq!(verify(&shifted, &s_at(one), &facts(one, 5), None), Err(EpisodeError::OffGrid));
+
+        let next_t0 = rat(3_100_000_000, 3); // m = 31.
+        let second = verify(&env, &at(1, next_t0, 50), &facts(next_t0, 50), Some(&first)).unwrap();
+        assert_eq!(second.chunk_index(), 1);
+        assert_eq!(
+            verify(&env, &at(1, next_t0, 50), &facts(next_t0, 50), Some(&second)),
+            Err(EpisodeError::ChunkIndexNotIncreasing { previous: 1, got: 1 })
+        );
+        assert_eq!(
+            verify(&env, &at(0, next_t0, 50), &facts(next_t0, 50), Some(&second)),
+            Err(EpisodeError::ChunkIndexNotIncreasing { previous: 1, got: 0 })
+        );
+        assert_eq!(verify(&env, &at(2, t0, 50), &facts(t0, 50), Some(&second)), Err(EpisodeError::Late));
+        let same = verify(&env, &at(5, next_t0, 50), &facts(next_t0, 50), Some(&second)).unwrap();
+        assert_eq!((same.chunk_index(), same.t0()), (5, next_t0), "an equal t0 supersedes");
+        let other_state = verify(&other, &foreign, &facts(t0, 50), None).unwrap();
+        assert_eq!(
+            verify(&env, &at(9, next_t0, 50), &facts(next_t0, 50), Some(&other_state)),
+            Err(EpisodeError::ForeignPrevious)
+        );
+        let e2 = EpisodeEnvelopeV2::try_new(2, env.dt(), period, 0, TEST_NONCE).unwrap();
+        let e2_state = verify(&e2, &ChunkBinding::for_envelope(&e2, 0, t0, 5, [7; 32]), &facts(t0, 5), None).unwrap();
+        assert_eq!(e2_state.epoch(), 2);
+        assert_eq!(
+            verify(&env, &at(9, next_t0, 50), &facts(next_t0, 50), Some(&e2_state)),
+            Err(EpisodeError::ForeignPrevious)
+        );
+        // Several faults at once report the first check in the documented order.
+        let mut bad = ChunkBinding::for_envelope(&other, 0, half, 0, [7; 32]);
+        bad.epoch = 9;
+        assert_eq!(verify(&env, &bad, &facts(t0, 3), Some(&second)), Err(EpisodeError::EnvelopeHashMismatch));
+    }
+
+    #[test]
+    fn integer_overflow_is_refused_and_extreme_values_do_not_wrap() {
+        let g = GOLDEN_V2_20MS;
+        assert_eq!(
+            EpisodeEnvelopeV2::from_text(&g.replace("origin_ns 0\n", "origin_ns 18446744073709551616\n")),
+            Err(EpisodeError::Overflow)
+        );
+        assert_eq!(
+            EpisodeEnvelopeV2::from_text(&g.replace("dt_num_ns 2000000\n", "dt_num_ns 99999999999999999999\n")),
+            Err(EpisodeError::Overflow)
+        );
+        assert_eq!(
+            super::steps_per_action(rat(u64::MAX, 1), rat(1, u64::MAX)),
+            Err(EpisodeError::Overflow)
+        );
+        assert_eq!(
+            EpisodeEnvelopeV2::try_new(0, rat(1, u64::MAX), rat(u64::MAX, 1), 0, TEST_NONCE),
+            Err(EpisodeError::Overflow)
+        );
+        let max = rat(u64::MAX, 1);
+        let env = EpisodeEnvelopeV2::try_new(u64::MAX, max, max, u64::MAX, [0xff; 32]).unwrap();
+        assert_eq!(EpisodeEnvelopeV2::from_text(&env.to_text()), Ok(env));
+        let facts = |t0| ChunkFacts { t0, period: max, n_action_steps: 50 };
+        let at = |t0| ChunkBinding::for_envelope(&env, u64::MAX, t0, 50, [0xff; 32]);
+        assert!(super::verify_chunk_binding(&env, &at(max), &facts(max), None).is_ok());
+        let tiny = rat(u64::MAX - 1, u64::MAX);
+        assert_eq!(super::verify_chunk_binding(&env, &at(tiny), &facts(tiny), None), Err(EpisodeError::OffGrid));
+        assert_eq!(super::require_on_grid(u64::MAX, rat(1, u64::MAX), rat(u64::MAX, 1)), Ok(()));
+        assert_eq!(ChunkBinding::from_text(&at(max).to_text()), Ok(at(max)));
+    }
+
+    /// Fixed seed. Random reduced clocks and on-grid bindings round-trip byte for byte, verify,
+    /// and every single-byte edit of their text is either refused or is itself canonical.
+    #[test]
+    fn randomized_records_round_trip_and_every_accepted_edit_is_canonical() {
+        let mut rng = crate::rng::Rng::new(0x5eed_0001);
+        let alphabet = b"0123456789abcdefABCDEF +-\n\rxz_";
+        let mut accepted_edits = 0usize;
+        let mut refused_edits = 0usize;
+        let mut built = 0usize;
+        for _ in 0..3_000 {
+            let dn = 1 + next_u64(&mut rng) % (1 << 40);
+            let dd = 1 + next_u64(&mut rng) % (1 << 20);
+            let g = super::gcd(dn, dd);
+            let dt = rat(dn / g, dd / g);
+            let k = 1 + next_u64(&mut rng) % 1_000;
+            let (pn, pd) = (dt.num_ns() * k, dt.den());
+            let g = super::gcd(pn, pd);
+            let period = rat(pn / g, pd / g);
+            let origin = next_u64(&mut rng) >> (next_u64(&mut rng) % 64);
+            let mut nonce = [0u8; 32];
+            for b in &mut nonce {
+                *b = rng.next_u32() as u8;
+            }
+            let env = EpisodeEnvelopeV2::try_new(next_u64(&mut rng), dt, period, origin, nonce).unwrap();
+            assert_eq!(env.steps_per_action(), k);
+            assert_eq!(env.dt_bits(), super::rne_f64_seconds(dt.num_ns(), dt.den()).unwrap());
+            let text = env.to_text();
+            let back = EpisodeEnvelopeV2::from_text(&text).unwrap();
+            assert_eq!((back, back.to_text()), (env, text.clone()));
+            let m = u128::from(next_u64(&mut rng) % 10_000);
+            let t0_num = u128::from(origin) * u128::from(period.den()) + m * u128::from(period.num_ns());
+            let Ok(t0_num) = u64::try_from(t0_num) else { continue };
+            let g = super::gcd(t0_num, period.den());
+            let t0 = rat(t0_num / g, period.den() / g);
+            let n = 1 + rng.next_u32() % 50;
+            let mut chunk = [0u8; 32];
+            for b in &mut chunk {
+                *b = rng.next_u32() as u8;
+            }
+            let binding = ChunkBinding::for_envelope(&env, next_u64(&mut rng), t0, n, chunk);
+            let facts = ChunkFacts { t0, period, n_action_steps: n };
+            assert!(super::verify_chunk_binding(&env, &binding, &facts, None).is_ok(), "{binding:?}");
+            let btext = binding.to_text();
+            assert_eq!(ChunkBinding::from_text(&btext).map(|b| b.to_text()), Ok(btext.clone()));
+            built += 1;
+            for source in [&text, &btext] {
+                let mut bytes = source.clone().into_bytes();
+                let i = rng.below(bytes.len() as u32) as usize;
+                bytes[i] = alphabet[rng.below(alphabet.len() as u32) as usize];
+                let edited = String::from_utf8(bytes).unwrap();
+                let (env_ok, bind_ok) = (EpisodeEnvelopeV2::from_text(&edited), ChunkBinding::from_text(&edited));
+                match (env_ok, bind_ok) {
+                    (Ok(e), _) => {
+                        assert_eq!(e.to_text(), edited);
+                        accepted_edits += 1;
+                    }
+                    (_, Ok(b)) => {
+                        assert_eq!(b.to_text(), edited);
+                        accepted_edits += 1;
+                    }
+                    _ => refused_edits += 1,
+                }
+            }
+        }
+        assert!(built > 2_000, "{built}");
+        assert!(accepted_edits > 0 && refused_edits > accepted_edits, "{accepted_edits} {refused_edits}");
     }
 }

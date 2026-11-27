@@ -75,6 +75,48 @@ The branch `cursor/clock-receipt-v2-epoch-58eb` at `8a2de44a5225b74972528ef2e3fe
 
 `ticks_per_action(control_period, sim_dt)` accepts the ratio only when it is an integer `k >= 1` and `k as f64 * sim_dt` equals `control_period`. `0.5` seconds at `dt = 0.125` is 4 ticks. `0.3 / 0.1` is not an integer in `f64` and is `TimebaseError::AmbiguousRate`, as is a control period shorter than one tick. `action_tick(index, k)` is `index * k` from tick 0 of the episode, checked. Action 0 is tick 0. Ferromotion's `ChunkClock` was not called. Nothing in that repository reads this epoch.
 
+### Envelope v2 and chunk binding 1, implemented here
+
+Agreed by the ferromorphic, ferric and ferromotion owners for the SO-100 30 Hz path. Envelope v1 above is unchanged, byte for byte, and its parser is untouched. `a_v1_envelope_still_reproduces_the_downstream_hash` rebuilds the v1 text for epoch 1, period 2000000 ns, origin 0, and pins its sha256 `170e9795fc32875de5a6f6a531e5efd51760b73013e2b1b4fc5e9ab7d4f8091a`.
+
+`EpisodeEnvelopeV2::to_text` writes the header `ferromorphic-episode 2` and then nine `key value` lines in this order: `version`, `epoch`, `dt_num_ns`, `dt_den`, `dt_bits`, `period_num_ns`, `period_den`, `origin_ns`, `episode_nonce`. Every line ends in `\n`. `dt_bits` is 16 lowercase hex digits and `episode_nonce` is 64.
+
+```text
+ferromorphic-episode 2
+version 2
+epoch 1
+dt_num_ns 5000000
+dt_den 3
+dt_bits 3f5b4e81b4e81b4f
+period_num_ns 100000000
+period_den 3
+origin_ns 0
+episode_nonce 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
+```
+
+Rules, each refused by a named `EpisodeError` variant and pinned by a test in `src/sim.rs`:
+
+1. `dt` and the period are nanoseconds as reduced rationals: `den > 0`, `num > 0`, `gcd(num, den) = 1`. A non-reduced value is `NotReduced` at parse time and at construction, so equal times have equal bytes.
+2. `dt_bits` is one round-to-nearest-even of the exact `dt_num_ns / (dt_den * 10^9)` seconds, computed by `rne_f64_seconds` with binary long division in `u128`. No `f64` division is involved. A record whose `dt_bits` differ is `DtBitsMismatch`. Pinned patterns: `5000000/3` (1/600 s) is `3f5b4e81b4e81b4f`, the bits of `1.0 / 600.0`. `2000000/1` is `3f60624dd2f1a9fc`, the bits of `0.002`. `100000000/3` (1/30 s) is `3fa1111111111111`. The 2 ms value equals the v1 forward product. Ties to even are pinned on the internal `u128` core, because a `u64` numerator over `den * 10^9` is either exact or not dyadic and cannot be an exact tie. The same routine is the one to use for a plant timestep stated as a rational.
+3. `period / dt` must be a positive integer, checked as `period_num * dt_den % (period_den * dt_num) == 0`. Otherwise `PeriodNotMultipleOfDt`. `steps_per_action` exposes it: 30 Hz over 1/600 s is 20, and 20 ms over 2 ms is 10.
+4. `episode_nonce` is a 32-byte constructor input. The library reads no OS randomness and no clock. The same inputs give the same text, and a different nonce gives a different envelope hash.
+5. All products are checked `u128` and a failure is `Overflow`. Nothing wraps.
+6. The parser refuses an unknown header version, a `version` line other than 2, an unknown, missing, duplicated or reordered line, uppercase hex, a leading `+` or `-`, a leading zero other than `0` itself, an empty value or an extra space, `\r`, a missing final newline, and trailing bytes. `to_text(from_text(x)) == x` for every accepted `x`. A randomized test with a fixed seed generates up to 3000 envelope and binding pairs, edits one byte of each record and checks that every accepted edit is itself canonical.
+7. `EpisodeRecord::from_text` routes the exact first line `ferromorphic-episode 1` to the v1 parser and `ferromorphic-episode 2` to the v2 parser. Any other first line is refused.
+
+`ChunkBinding::to_text` writes the header `ferromorphic-chunk-binding 1` and nine lines: `envelope_sha256`, `epoch`, `chunk_index`, `t0_num_ns`, `t0_den`, `period_num_ns`, `period_den`, `n_action_steps`, `chunk_sha256`. The text rules are the envelope's. `envelope_sha256` is the SHA-256 of the exact v2 envelope text. `chunk_sha256` is Ferric's `digest_sha256` over the full canonical chunk bytes as emitted, header included. This crate does not link Ferric. `t0` may be `0/1`; every other rational in the record must be positive.
+
+`verify_chunk_binding(envelope, binding, chunk_facts, previous)` is a pure function. The receiver supplies the `t0`, period and `n` it decoded from the chunk bytes, and the `BindingState` returned by the previous acceptance, if any. It refuses, in this order: `EnvelopeHashMismatch`, `EpochMismatch`, `PeriodNotEnvelope`, `PeriodNotChunk`, `T0NotChunk`, `StepsNotChunk`, `NoActionSteps` for `n = 0`, `TooManyActionSteps` for `n > 50`, `OffGrid` unless `t0 = origin_ns + m * period` for an integer `m >= 0` (exact cross-multiplication), `ForeignPrevious` when the previous state has another envelope hash or epoch, `ChunkIndexNotIncreasing` for a duplicate or lower index, and `Late` when `t0` is earlier than the previous `t0`. An equal `t0` with a higher index is accepted. Nothing is rounded.
+
+Golden vectors, generated outside the crate with Python `fractions` and `hashlib` and committed under `tools/fixtures/` with `episode-v2-golden.sha256`. The fixed test nonce is the bytes `0x00` through `0x1f`.
+
+- `episode-v2-20ms.txt`: epoch 1, `dt` 2000000/1, period 20000000/1, origin 0. sha256 `dd525f577974d4065d04cb546a1d9636d1006bce40049f630d1275a4448510d3`.
+- `episode-v2-30hz.txt`: the 30 Hz clock, with `dt` at 1/600 s (5000000/3 ns) and the period at 100000000/3 ns, same epoch, origin and nonce. sha256 `4463c0471d8d4bb0451d3170e9a9dcd337662679225639345427f450b380b6ba`. No chunk is bound to it yet; Ferric v3 goldens come later.
+- `chunk-binding-v1-nonempty.txt`: binds the 20 ms envelope to Ferric v2 golden `6d668d7e25c89249c890d895ef15b8fdcbb97dab7a1339a0a97605c6e1172d86` (465 B), index 0, `t0` 1000000000/1, `n` 2. sha256 `a16fe7ec9ff4fc20cbc5971e160ad1b724468bac23681474545be39012f3f174`. It verifies.
+- `chunk-binding-v1-empty.txt`: the same with Ferric v2 empty `6295818fa11b85b37ad8054c75e0a1935b0c0cbb5d7e419090c2520a17b1744e` (449 B) and `n` 0. sha256 `f9c519d86ad155cc57fba372e4e11d3fb62208802b9f013f8b98d14ddf918f60`. It parses and round-trips, and `verify_chunk_binding` refuses it with `NoActionSteps`.
+
+The two Ferric v2 digests are used only on that integer grid. `t0` and the step period in the test are read from the fixture bytes themselves. Not done here: `Sim` does not yet take an envelope v2 in `episode_start`, `StepReceipt` does not carry a binding hash, and no Ferric chunk was decoded by this crate beyond those two fields and `n`.
+
 ### Phase inside one tick
 
 `Sim::step` does these four things, in this order.

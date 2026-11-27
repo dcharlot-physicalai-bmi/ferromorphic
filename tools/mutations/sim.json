@@ -204,5 +204,180 @@
   "label": "a reset leaves every neuron's state exactly where it was",
   "old": "        for n in &mut self.neurons {\n            n.reset();\n        }",
   "new": "        for n in &mut self.neurons {\n            let _ = n;\n        }"
+ },
+ {
+  "label": "rne rounds a guard bit up without checking sticky or parity",
+  "old": "if sig.guard == Some(true) && (sticky || mant & 1 == 1) {",
+  "new": "if sig.guard == Some(true) {"
+ },
+ {
+  "label": "rne truncates instead of rounding",
+  "old": "if sig.guard == Some(true) && (sticky || mant & 1 == 1) {",
+  "new": "if false && sig.guard == Some(true) && (sticky || mant & 1 == 1) {"
+ },
+ {
+  "label": "rne ignores the remainder in the sticky bit",
+  "old": "let sticky = sig.sticky || rem != 0;",
+  "new": "let sticky = sig.sticky;"
+ },
+ {
+  "label": "rne forgets the carry into the exponent",
+  "old": "            mant >>= 1;\n            exp += 1;\n",
+  "new": "            mant >>= 1;\n"
+ },
+ {
+  "label": "rne keeps 52 significant bits",
+  "old": "if self.taken < 53 {",
+  "new": "if self.taken < 52 {"
+ },
+ {
+  "label": "rne drops the bits after the round bit",
+  "old": "            self.sticky |= bit;",
+  "new": "            let _ = bit;"
+ },
+ {
+  "label": "rne is off by one in the exponent bias",
+  "old": "u64::try_from(exp + 1023)",
+  "new": "u64::try_from(exp + 1022)"
+ },
+ {
+  "label": "rne scales by 1e6 instead of 1e9",
+  "old": "const NS_PER_S: u128 = 1_000_000_000;",
+  "new": "const NS_PER_S: u128 = 1_000_000;"
+ },
+ {
+  "label": "a non-reduced rational is accepted",
+  "old": "        if gcd(num_ns, den) != 1 {\n            return Err(EpisodeError::NotReduced { num_ns, den });\n        }\n",
+  "new": ""
+ },
+ {
+  "label": "a zero denominator is accepted by the rational",
+  "old": "        if den == 0 {\n            return Err(EpisodeError::ZeroDenominator);\n        }\n        if gcd(",
+  "new": "        if gcd("
+ },
+ {
+  "label": "steps_per_action accepts a remainder",
+  "old": "    if num % den != 0 {\n        return Err(EpisodeError::PeriodNotMultipleOfDt);\n    }\n    u64::try_from",
+  "new": "    u64::try_from"
+ },
+ {
+  "label": "steps_per_action truncates instead of refusing overflow",
+  "old": "u64::try_from(num / den).map_err(|_| EpisodeError::Overflow)",
+  "new": "Ok(num as u64 / den as u64)"
+ },
+ {
+  "label": "from_text accepts any dt_bits",
+  "old": "        if envelope.dt_bits != dt_bits {",
+  "new": "        if false && envelope.dt_bits != dt_bits {"
+ },
+ {
+  "label": "from_text accepts any version line",
+  "old": "        if version != EPISODE_ENVELOPE_V2_VERSION {",
+  "new": "        if false {"
+ },
+ {
+  "label": "a missing final newline is accepted",
+  "old": "    let Some(body) = text.strip_suffix('\\n') else {\n        return Err(EpisodeError::MissingNewline);\n    };",
+  "new": "    let body = text.strip_suffix('\\n').unwrap_or(text);"
+ },
+ {
+  "label": "trailing lines are ignored",
+  "old": "        if at == N {\n",
+  "new": "        if at == N + 1 {\n"
+ },
+ {
+  "label": "a reordered line is reported as missing",
+  "old": "                if lines[1..].iter().any(|l| line_key(l) == Some(keys[at])) {",
+  "new": "                if false {"
+ },
+ {
+  "label": "a leading zero is accepted",
+  "old": "|| (bytes.len() > 1 && bytes[0] == b'0')",
+  "new": ""
+ },
+ {
+  "label": "uppercase hex is accepted",
+  "old": "        b'a'..=b'f' => Ok(b - b'a' + 10),",
+  "new": "        b'a'..=b'f' => Ok(b - b'a' + 10),\n        b'A'..=b'F' => Ok(b - b'A' + 10),"
+ },
+ {
+  "label": "the verifier skips the envelope hash",
+  "old": "    if binding.envelope_sha256 != envelope_sha256 {",
+  "new": "    if false {"
+ },
+ {
+  "label": "the verifier skips the epoch",
+  "old": "    if binding.epoch != envelope.epoch {",
+  "new": "    if false {"
+ },
+ {
+  "label": "the verifier skips the envelope period",
+  "old": "    if binding.period != envelope.period {",
+  "new": "    if false {"
+ },
+ {
+  "label": "the verifier skips the chunk period",
+  "old": "    if binding.period != chunk.period {",
+  "new": "    if false {"
+ },
+ {
+  "label": "the verifier skips the chunk t0",
+  "old": "    if binding.t0 != chunk.t0 {",
+  "new": "    if false {"
+ },
+ {
+  "label": "the verifier skips the chunk step count",
+  "old": "    if binding.n_action_steps != chunk.n_action_steps {",
+  "new": "    if false {"
+ },
+ {
+  "label": "the verifier accepts n = 0",
+  "old": "    if binding.n_action_steps == 0 {",
+  "new": "    if false {"
+ },
+ {
+  "label": "the verifier accepts n = 51",
+  "old": "    if binding.n_action_steps > MAX_ACTION_STEPS {",
+  "new": "    if binding.n_action_steps > MAX_ACTION_STEPS + 1 {"
+ },
+ {
+  "label": "the verifier skips the grid",
+  "old": "    require_on_grid(envelope.origin_ns, envelope.period, binding.t0)?;",
+  "new": ""
+ },
+ {
+  "label": "the grid accepts a t0 before the origin",
+  "old": "    if a < origin_scaled {\n        return Err(EpisodeError::OffGrid);\n    }\n    let num = mul_u128(a - origin_scaled",
+  "new": "    let num = mul_u128(a.wrapping_sub(origin_scaled)"
+ },
+ {
+  "label": "the grid ignores the period denominator",
+  "old": "    let num = mul_u128(a - origin_scaled, u128::from(period.den))?;",
+  "new": "    let num = a - origin_scaled;"
+ },
+ {
+  "label": "the verifier accepts a foreign previous state",
+  "old": "        if prev.envelope_sha256 != envelope_sha256 || prev.epoch != binding.epoch {",
+  "new": "        if false {"
+ },
+ {
+  "label": "the verifier accepts a repeated chunk index",
+  "old": "        if binding.chunk_index <= prev.chunk_index {",
+  "new": "        if binding.chunk_index < prev.chunk_index {"
+ },
+ {
+  "label": "the verifier accepts a late t0",
+  "old": "        if rational_lt(binding.t0, prev.t0)? {",
+  "new": "        if false {"
+ },
+ {
+  "label": "late compares the wrong way",
+  "old": "    Ok(l < r)",
+  "new": "    Ok(l > r)"
+ },
+ {
+  "label": "the dispatcher sends v2 to nothing",
+  "old": "        } else if header == EPISODE_ENVELOPE_V2_HEADER {",
+  "new": "        } else if false {"
  }
 ]
