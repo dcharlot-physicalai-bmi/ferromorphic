@@ -1111,8 +1111,10 @@ impl<N: crate::neuron::Neuron> Sim<N> {
     /// Canonical bytes of the clock, the mode, `exact_timing`, the ledger counters, the delivery
     /// ring, `inject`, `touched`, and `as_of`.
     ///
-    /// It does not include [`Sim::net`] or [`Sim::neurons`]. Those stay public and are compared
-    /// with `PartialEq`. The ring is in slot order, and deliveries inside a slot stay in insertion
+    /// It does not include [`Sim::net`] or [`Sim::neurons`], and that meaning is fixed: bind and
+    /// receipt hashes are taken over exactly these bytes. [`Sim::full_state_bytes`] is the
+    /// versioned export that adds the net and every neuron, and [`Sim::from_full_state`] restores
+    /// from it. The ring is in slot order, and deliveries inside a slot stay in insertion
     /// order. `touched` stays in its current order.
     ///
     /// Layout, all little-endian: `dt` bits, mode (`0` clocked, `1` event), `t`, `epoch`, a
@@ -3679,7 +3681,7 @@ mod tests {
 
     /// Bind is a pure check. The receipt text stays byte-for-byte. [`Sim::state_bytes`] covers
     /// the clock, mode, `exact_timing`, ledger, delivery ring, `inject`, `touched`, and `as_of`.
-    /// `net` and `neurons` are compared beside it.
+    /// `net` and `neurons` are compared beside it here; `Sim::full_state_bytes` is what covers them.
     #[test]
     fn bind_leaves_the_sim_state_and_the_receipt_bytes() {
         let period = 1_000u64;

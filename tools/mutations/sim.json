@@ -379,5 +379,45 @@
   "label": "the dispatcher sends v2 to nothing",
   "old": "        } else if header == EPISODE_ENVELOPE_V2_HEADER {",
   "new": "        } else if false {"
+ },
+ {
+  "label": "the full-state checksum is not checked",
+  "old": "        if crate::reservoir::sha256(body) != digest {",
+  "new": "        if false {"
+ },
+ {
+  "label": "any full-state version is accepted",
+  "old": "        if version != FULL_STATE_VERSION {",
+  "new": "        if false {"
+ },
+ {
+  "label": "another model's full state loads",
+  "old": "        if r.take(tag_len)? != N::STATE_MODEL.as_bytes() {",
+  "new": "        if r.take(tag_len)?.is_empty() {"
+ },
+ {
+  "label": "a postsynaptic index past the net is accepted",
+  "old": "    if post.iter().any(|&p| p as usize >= n) || delay.iter().any(|&d| d > max_delay) {",
+  "new": "    if delay.iter().any(|&d| d > max_delay) {"
+ },
+ {
+  "label": "restore drops the delivery ring",
+  "old": "        sim.ring = core.ring;",
+  "new": "        let _ = core.ring;"
+ },
+ {
+  "label": "restore drops the ledger",
+  "old": "        sim.ledger = core.ledger;",
+  "new": "        let _ = core.ledger;"
+ },
+ {
+  "label": "restore forgets exact timing",
+  "old": "        if core.exact_timing {\n            sim = sim.with_exact_timing().map_err(FullStateError::Sim)?;",
+  "new": "        if false {\n            sim = sim.with_exact_timing().map_err(FullStateError::Sim)?;"
+ },
+ {
+  "label": "a bool byte of 2 reads as true",
+  "old": "            1 => Ok(true),\n            _ => Err(FullStateError::BadValue),",
+  "new": "            _ => Ok(true),"
  }
 ]
