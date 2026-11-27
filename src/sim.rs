@@ -2395,6 +2395,521 @@ fn hex_lower(bytes: &[u8]) -> String {
     s
 }
 
+// ---- Full state, version 1 -----------------------------------------------------------------------
+//
+// `Sim::state_bytes` keeps its meaning: the clock, the mode, `exact_timing`, the ledger, the
+// delivery ring, `inject`, `touched` and `as_of`, and nothing else. The full state below wraps
+// those exact bytes and adds the net and every neuron, so a restored simulation continues bit for
+// bit where the exported one stopped.
+
+/// Magic that opens [`Sim::full_state_bytes`]. The trailing NUL keeps it from being a text prefix.
+pub const FULL_STATE_MAGIC: &[u8] = b"ferromorphic-sim-state\0";
+/// The only full-state version this crate writes or reads.
+pub const FULL_STATE_VERSION: u32 = 1;
+
+/// Why [`Sim::from_full_state`] refused its input. Nothing is partially restored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FullStateError {
+    /// The bytes end before a field the layout requires.
+    Truncated,
+    /// The first bytes are not [`FULL_STATE_MAGIC`].
+    BadMagic,
+    /// A version other than [`FULL_STATE_VERSION`].
+    UnknownVersion {
+        /// The version found.
+        got: u32,
+    },
+    /// The trailing SHA-256 does not match the bytes before it.
+    ChecksumMismatch,
+    /// The neuron model tag is not the one of the type being restored.
+    WrongModel,
+    /// A neuron record is not [`NeuronState::STATE_LEN`] bytes for the type being restored.
+    WrongStateLength {
+        /// Record length found.
+        got: u32,
+        /// Record length of the type being restored.
+        want: u32,
+    },
+    /// A flag, presence, mode or enum byte outside its defined values.
+    BadValue,
+    /// A length does not fit this platform's `usize`, or a count disagrees with another.
+    Inconsistent,
+    /// The CSR topology is malformed: offsets, a postsynaptic index, or a delay past `max_delay`.
+    InvalidNet,
+    /// The ring, `inject`, `touched` or `as_of` disagree with the net.
+    InvalidRing,
+    /// Bytes are left over between the last field and the checksum.
+    TrailingBytes,
+    /// [`Sim::new`] or [`Sim::with_exact_timing`] refused the restored configuration.
+    Sim(SimError),
+    /// The restored clock fails [`Sim::revalidate_public_clock`].
+    Clock(TimebaseError),
+}
+
+impl core::fmt::Display for FullStateError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Truncated => f.write_str("full state ends before a required field"),
+            Self::BadMagic => f.write_str("not a ferromorphic full state"),
+            Self::UnknownVersion { got } => write!(f, "full state version {got} is not 1"),
+            Self::ChecksumMismatch => f.write_str("full state checksum does not match its bytes"),
+            Self::WrongModel => f.write_str("full state holds a different neuron model"),
+            Self::WrongStateLength { got, want } => {
+                write!(f, "neuron record is {got} bytes, this model's is {want}")
+            }
+            Self::BadValue => f.write_str("a flag, presence, mode or enum byte is out of range"),
+            Self::Inconsistent => f.write_str("a length or count in the full state is inconsistent"),
+            Self::InvalidNet => f.write_str("the network topology in the full state is malformed"),
+            Self::InvalidRing => f.write_str("the delivery state disagrees with the network"),
+            Self::TrailingBytes => f.write_str("bytes follow the last full-state field"),
+            Self::Sim(err) => write!(f, "restored configuration refused: {err}"),
+            Self::Clock(err) => write!(f, "restored clock refused: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for FullStateError {}
+
+/// A neuron model whose complete state can be written and read back bit for bit.
+///
+/// The record is every field of the model, parameters and dynamic state alike, in declaration
+/// order: an `f64` as its little-endian bits, a `u32` little-endian, a `bool` as one byte `0` or
+/// `1`, an enum as one byte tag, and a nested model as its own record in place. Every
+/// [`Neuron`] in this crate implements it, and every one of them is a plain `Copy` struct whose
+/// fields are all public, so these fields are the whole state: nothing is cached elsewhere.
+pub trait NeuronState: Neuron {
+    /// Model tag written into the full state, so one model's bytes cannot load as another's.
+    const STATE_MODEL: &'static str;
+    /// Bytes in one record.
+    const STATE_LEN: usize;
+    /// Append exactly [`NeuronState::STATE_LEN`] bytes.
+    fn put_state(&self, out: &mut Vec<u8>);
+    /// Read one record of exactly [`NeuronState::STATE_LEN`] bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`FullStateError::Truncated`] or [`FullStateError::TrailingBytes`] for a wrong length,
+    /// [`FullStateError::BadValue`] for a bool or enum byte outside its values.
+    fn take_state(bytes: &[u8]) -> Result<Self, FullStateError>;
+}
+
+struct StateReader<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> StateReader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, at: 0 }
+    }
+    fn take(&mut self, n: usize) -> Result<&'a [u8], FullStateError> {
+        let end = self.at.checked_add(n).ok_or(FullStateError::Truncated)?;
+        if end > self.bytes.len() {
+            return Err(FullStateError::Truncated);
+        }
+        let out = &self.bytes[self.at..end];
+        self.at = end;
+        Ok(out)
+    }
+    fn u8(&mut self) -> Result<u8, FullStateError> {
+        Ok(self.take(1)?[0])
+    }
+    fn u32(&mut self) -> Result<u32, FullStateError> {
+        let mut b = [0u8; 4];
+        b.copy_from_slice(self.take(4)?);
+        Ok(u32::from_le_bytes(b))
+    }
+    fn u64(&mut self) -> Result<u64, FullStateError> {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(self.take(8)?);
+        Ok(u64::from_le_bytes(b))
+    }
+    fn f64(&mut self) -> Result<f64, FullStateError> {
+        Ok(f64::from_bits(self.u64()?))
+    }
+    fn flag(&mut self) -> Result<bool, FullStateError> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(FullStateError::BadValue),
+        }
+    }
+    fn len(&mut self) -> Result<usize, FullStateError> {
+        usize::try_from(self.u64()?).map_err(|_| FullStateError::Inconsistent)
+    }
+    /// A count of items of `item` bytes each, refused before allocating if the rest cannot hold it.
+    fn count(&mut self, item: usize) -> Result<usize, FullStateError> {
+        let n = self.len()?;
+        let need = n.checked_mul(item).ok_or(FullStateError::Truncated)?;
+        if need > self.bytes.len() - self.at {
+            return Err(FullStateError::Truncated);
+        }
+        Ok(n)
+    }
+    fn opt_u64(&mut self) -> Result<Option<u64>, FullStateError> {
+        if self.flag()? { Ok(Some(self.u64()?)) } else { Ok(None) }
+    }
+    fn finish(&self) -> Result<(), FullStateError> {
+        if self.at == self.bytes.len() { Ok(()) } else { Err(FullStateError::TrailingBytes) }
+    }
+}
+
+fn put_f64(out: &mut Vec<u8>, value: f64) {
+    out.extend(value.to_bits().to_le_bytes());
+}
+fn put_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend(value.to_le_bytes());
+}
+fn put_u64(out: &mut Vec<u8>, value: u64) {
+    out.extend(value.to_le_bytes());
+}
+
+/// The in-place record codec shared by top-level and nested models.
+trait StateCodec: Sized {
+    const LEN: usize;
+    fn put(&self, out: &mut Vec<u8>);
+    fn get(r: &mut StateReader<'_>) -> Result<Self, FullStateError>;
+}
+
+macro_rules! state_codec {
+    (@put $out:ident, $value:expr, f64) => { put_f64($out, $value) };
+    (@put $out:ident, $value:expr, u32) => { put_u32($out, $value) };
+    (@put $out:ident, $value:expr, bool) => { $out.push(u8::from($value)) };
+    (@put $out:ident, $value:expr, [$ty:ty]) => { StateCodec::put(&$value, $out) };
+    (@get $r:ident, f64) => { $r.f64()? };
+    (@get $r:ident, u32) => { $r.u32()? };
+    (@get $r:ident, bool) => { $r.flag()? };
+    (@get $r:ident, [$ty:ty]) => { <$ty as StateCodec>::get($r)? };
+    (@len f64) => { 8 };
+    (@len u32) => { 4 };
+    (@len bool) => { 1 };
+    (@len [$ty:ty]) => { <$ty as StateCodec>::LEN };
+    ($model:ty, $tag:literal, { $($field:ident : $kind:tt),* $(,)? }) => {
+        impl StateCodec for $model {
+            const LEN: usize = 0 $(+ state_codec!(@len $kind))*;
+            fn put(&self, out: &mut Vec<u8>) {
+                $(state_codec!(@put out, self.$field, $kind);)*
+            }
+            fn get(r: &mut StateReader<'_>) -> Result<Self, FullStateError> {
+                // A struct literal evaluates its fields in the order written, which is the order
+                // `put` wrote them.
+                Ok(Self { $($field: state_codec!(@get r, $kind)),* })
+            }
+        }
+        impl NeuronState for $model {
+            const STATE_MODEL: &'static str = $tag;
+            const STATE_LEN: usize = <$model as StateCodec>::LEN;
+            fn put_state(&self, out: &mut Vec<u8>) {
+                StateCodec::put(self, out);
+            }
+            fn take_state(bytes: &[u8]) -> Result<Self, FullStateError> {
+                let mut r = StateReader::new(bytes);
+                let value = <$model as StateCodec>::get(&mut r)?;
+                r.finish()?;
+                Ok(value)
+            }
+        }
+    };
+}
+
+impl StateCodec for crate::hh::Integrator {
+    const LEN: usize = 1;
+    fn put(&self, out: &mut Vec<u8>) {
+        out.push(match self {
+            Self::ExponentialEuler => 0,
+            Self::ForwardEuler => 1,
+            Self::Rk4 => 2,
+        });
+    }
+    fn get(r: &mut StateReader<'_>) -> Result<Self, FullStateError> {
+        match r.u8()? {
+            0 => Ok(Self::ExponentialEuler),
+            1 => Ok(Self::ForwardEuler),
+            2 => Ok(Self::Rk4),
+            _ => Err(FullStateError::BadValue),
+        }
+    }
+}
+
+impl StateCodec for crate::convert::Reset {
+    const LEN: usize = 1;
+    fn put(&self, out: &mut Vec<u8>) {
+        out.push(match self {
+            Self::ToZero => 0,
+            Self::BySubtraction => 1,
+        });
+    }
+    fn get(r: &mut StateReader<'_>) -> Result<Self, FullStateError> {
+        match r.u8()? {
+            0 => Ok(Self::ToZero),
+            1 => Ok(Self::BySubtraction),
+            _ => Err(FullStateError::BadValue),
+        }
+    }
+}
+
+state_codec!(crate::neuron::Lif, "lif", {
+    tau_m: f64, v_rest: f64, v_th: f64, v_reset: f64, r_m: f64, t_ref: f64, v: f64, refractory: f64,
+});
+state_codec!(crate::neuron::IntegrateAndFire, "integrate-and-fire", { c: f64, v_th: f64, v_reset: f64, v: f64 });
+state_codec!(crate::neuron::AdaptiveLif, "adaptive-lif", {
+    lif: [crate::neuron::Lif], theta_0: f64, tau_a: f64, beta: f64, theta: f64,
+});
+state_codec!(crate::neuron::Izhikevich, "izhikevich", {
+    a: f64, b: f64, c: f64, d: f64, v: f64, u: f64, substeps: u32,
+});
+state_codec!(crate::hh::HodgkinHuxley, "hodgkin-huxley", {
+    c_m: f64, g_na: f64, g_k: f64, g_leak: f64, e_na: f64, e_k: f64, e_leak: f64, v: f64, m: f64, h: f64,
+    n: f64, area_cm2: f64, integrator: [crate::hh::Integrator], substeps: u32, v_detect: f64,
+    detect_reset: f64, armed: bool,
+});
+state_codec!(crate::hh::ReducedHh, "reduced-hh", {
+    c_m: f64, g_na: f64, g_k: f64, g_leak: f64, e_na: f64, e_k: f64, e_leak: f64, v: f64, n: f64,
+    h_intercept: f64, h_slope: f64, area_cm2: f64, substeps: u32, v_detect: f64, detect_reset: f64, armed: bool,
+});
+state_codec!(crate::convert::SpikingRelu, "spiking-relu", {
+    c: f64, v_th: f64, v: f64, reset: [crate::convert::Reset], floor_at_zero: bool,
+});
+state_codec!(crate::exponential::Qif, "qif", {
+    tau_m: f64, v_rest: f64, v_c: f64, r_m: f64, v_peak: f64, v_reset: f64, t_ref: f64, v: f64, refractory: f64,
+});
+state_codec!(crate::exponential::Theta, "theta", {
+    tau: f64, i_ref: f64, bias: f64, v_mid: f64, v_scale: f64, theta: f64, substeps: u32,
+});
+state_codec!(crate::exponential::Eif, "eif", {
+    c: f64, g_l: f64, e_l: f64, v_t: f64, delta_t: f64, v_peak: f64, v_reset: f64, t_ref: f64, v: f64,
+    refractory: f64, substeps: u32,
+});
+state_codec!(crate::exponential::AdEx, "adex", {
+    eif: [crate::exponential::Eif], a: f64, tau_w: f64, b: f64, w: f64,
+});
+
+/// The parts of [`Sim::state_bytes`], read back.
+struct CoreState {
+    dt: f64,
+    mode: Mode,
+    t: u64,
+    epoch: u64,
+    origin_ns: Option<u64>,
+    period_ns: Option<u64>,
+    exact_timing: bool,
+    ledger: Ledger,
+    ring: Vec<Vec<(u32, f64)>>,
+    inject: Vec<f64>,
+    touched: Vec<u32>,
+    as_of: Vec<u64>,
+}
+
+fn read_core(bytes: &[u8]) -> Result<CoreState, FullStateError> {
+    let mut r = StateReader::new(bytes);
+    let dt = r.f64()?;
+    let mode = match r.u8()? {
+        0 => Mode::Clocked,
+        1 => Mode::EventDriven,
+        _ => return Err(FullStateError::BadValue),
+    };
+    let t = r.u64()?;
+    let epoch = r.u64()?;
+    let origin_ns = r.opt_u64()?;
+    let period_ns = r.opt_u64()?;
+    let exact_timing = r.flag()?;
+    let ledger = Ledger {
+        syn_ops: r.u64()?,
+        syn_fetches: r.u64()?,
+        neuron_updates_idle: r.u64()?,
+        neuron_updates_driven: r.u64()?,
+        spikes_out: r.u64()?,
+        reads: r.u64()?,
+    };
+    let slots = r.count(8)?;
+    let mut ring = Vec::with_capacity(slots);
+    for _ in 0..slots {
+        let n = r.count(12)?;
+        let mut slot = Vec::with_capacity(n);
+        for _ in 0..n {
+            slot.push((r.u32()?, r.f64()?));
+        }
+        ring.push(slot);
+    }
+    let n = r.count(8)?;
+    let inject = (0..n).map(|_| r.f64()).collect::<Result<Vec<_>, _>>()?;
+    let n = r.count(4)?;
+    let touched = (0..n).map(|_| r.u32()).collect::<Result<Vec<_>, _>>()?;
+    let n = r.count(8)?;
+    let as_of = (0..n).map(|_| r.u64()).collect::<Result<Vec<_>, _>>()?;
+    r.finish()?;
+    Ok(CoreState { dt, mode, t, epoch, origin_ns, period_ns, exact_timing, ledger, ring, inject, touched, as_of })
+}
+
+fn read_net(r: &mut StateReader<'_>) -> Result<Net, FullStateError> {
+    let n = r.len()?;
+    let n_syn = r.len()?;
+    let max_delay = r.u32()?;
+    let offsets = n.checked_add(1).ok_or(FullStateError::Inconsistent)?;
+    let need = offsets
+        .checked_mul(8)
+        .and_then(|a| n_syn.checked_mul(16).and_then(|b| a.checked_add(b)))
+        .ok_or(FullStateError::Truncated)?;
+    if need > r.bytes.len() - r.at {
+        return Err(FullStateError::Truncated);
+    }
+    let offset = (0..offsets)
+        .map(|_| r.len())
+        .collect::<Result<Vec<_>, _>>()?;
+    let post = (0..n_syn).map(|_| r.u32()).collect::<Result<Vec<_>, _>>()?;
+    let w = (0..n_syn).map(|_| r.f64()).collect::<Result<Vec<_>, _>>()?;
+    let delay = (0..n_syn).map(|_| r.u32()).collect::<Result<Vec<_>, _>>()?;
+    if offset[0] != 0 || offset[n] != n_syn || offset.windows(2).any(|p| p[0] > p[1]) {
+        return Err(FullStateError::InvalidNet);
+    }
+    if post.iter().any(|&p| p as usize >= n) || delay.iter().any(|&d| d > max_delay) {
+        return Err(FullStateError::InvalidNet);
+    }
+    Ok(Net { n, offset, post, w, delay, n_syn, max_delay })
+}
+
+impl<N: NeuronState> Sim<N> {
+    /// Version-1 full state: everything [`Sim::from_full_state`] needs to continue this
+    /// simulation bit for bit.
+    ///
+    /// Unlike [`Sim::state_bytes`], which is unchanged and still excludes them, this covers the
+    /// net and every neuron. Layout, all little-endian:
+    ///
+    /// 1. [`FULL_STATE_MAGIC`], then [`FULL_STATE_VERSION`] as `u32`.
+    /// 2. The model tag [`NeuronState::STATE_MODEL`]: `u32` length, then its bytes.
+    /// 3. The exact [`Sim::state_bytes`] of this simulation: `u64` length, then the bytes.
+    /// 4. The net: `n`, `n_syn` (`u64`), `max_delay` (`u32`), the `n + 1` CSR offsets (`u64`),
+    ///    then `post` (`u32`), weight bits (`u64`) and `delay` (`u32`) for every synapse. The net
+    ///    is the topology, the weights and the delays; [`Net`] holds no plastic or other dynamic
+    ///    synapse state, and a [`Sim`] has none outside its delivery ring, which item 3 covers.
+    /// 5. The neurons: count (`u64`), record length (`u32`), then each record of
+    ///    [`NeuronState::put_state`].
+    /// 6. The SHA-256 of every byte before it.
+    ///
+    /// The same state produces the same bytes.
+    #[must_use]
+    pub fn full_state_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(FULL_STATE_MAGIC);
+        put_u32(&mut out, FULL_STATE_VERSION);
+        put_u32(&mut out, N::STATE_MODEL.len() as u32);
+        out.extend_from_slice(N::STATE_MODEL.as_bytes());
+        let core = self.state_bytes();
+        put_u64(&mut out, core.len() as u64);
+        out.extend_from_slice(&core);
+        let net = &self.net;
+        put_u64(&mut out, net.n as u64);
+        put_u64(&mut out, net.n_syn as u64);
+        put_u32(&mut out, net.max_delay);
+        for &o in &net.offset {
+            put_u64(&mut out, o as u64);
+        }
+        for &p in &net.post {
+            put_u32(&mut out, p);
+        }
+        for &w in &net.w {
+            put_f64(&mut out, w);
+        }
+        for &d in &net.delay {
+            put_u32(&mut out, d);
+        }
+        put_u64(&mut out, self.neurons.len() as u64);
+        put_u32(&mut out, N::STATE_LEN as u32);
+        for neuron in &self.neurons {
+            neuron.put_state(&mut out);
+        }
+        let digest = crate::reservoir::sha256(&out);
+        out.extend_from_slice(&digest);
+        out
+    }
+
+    /// Build a simulation from [`Sim::full_state_bytes`].
+    ///
+    /// The checks run in this order and the first failure is returned: magic, version, checksum,
+    /// model tag and record length, then every field. The restored configuration goes through
+    /// [`Sim::new`] and, when exact timing was on, [`Sim::with_exact_timing`], so it is refused
+    /// for the same reasons a freshly built one would be, and its clock must pass
+    /// [`Sim::revalidate_public_clock`]. The ring must have `max_delay + 1` slots and deliveries
+    /// only to neurons that exist; `inject` and `as_of` must have one entry per neuron and
+    /// `touched` only valid indexes.
+    ///
+    /// # Errors
+    ///
+    /// A [`FullStateError`] naming the first check that failed. A truncated input is usually
+    /// [`FullStateError::ChecksumMismatch`], because the checksum is checked before the fields.
+    pub fn from_full_state(bytes: &[u8]) -> Result<Self, FullStateError> {
+        let head = FULL_STATE_MAGIC.len();
+        if bytes.len() < head || &bytes[..head] != FULL_STATE_MAGIC {
+            return Err(if bytes.len() < head && FULL_STATE_MAGIC.starts_with(bytes) {
+                FullStateError::Truncated
+            } else {
+                FullStateError::BadMagic
+            });
+        }
+        let mut r = StateReader::new(bytes);
+        r.take(head)?;
+        let version = r.u32()?;
+        if version != FULL_STATE_VERSION {
+            return Err(FullStateError::UnknownVersion { got: version });
+        }
+        if bytes.len() < r.at + 32 {
+            return Err(FullStateError::Truncated);
+        }
+        let (body, digest) = bytes.split_at(bytes.len() - 32);
+        if crate::reservoir::sha256(body) != digest {
+            return Err(FullStateError::ChecksumMismatch);
+        }
+        let mut r = StateReader { bytes: body, at: r.at };
+        let tag_len = usize::try_from(r.u32()?).map_err(|_| FullStateError::Inconsistent)?;
+        if r.take(tag_len)? != N::STATE_MODEL.as_bytes() {
+            return Err(FullStateError::WrongModel);
+        }
+        let core_len = r.len()?;
+        let core = read_core(r.take(core_len)?)?;
+        let net = read_net(&mut r)?;
+        let count = r.len()?;
+        let record = r.u32()?;
+        if usize::try_from(record).ok() != Some(N::STATE_LEN) {
+            return Err(FullStateError::WrongStateLength { got: record, want: N::STATE_LEN as u32 });
+        }
+        let total = count.checked_mul(N::STATE_LEN).ok_or(FullStateError::Truncated)?;
+        let records = r.take(total)?;
+        r.finish()?;
+        let neurons = records
+            .chunks_exact(N::STATE_LEN.max(1))
+            .take(count)
+            .map(N::take_state)
+            .collect::<Result<Vec<_>, _>>()?;
+        if neurons.len() != count {
+            return Err(FullStateError::Inconsistent);
+        }
+        let n = net.n;
+        if core.ring.len() != net.max_delay as usize + 1
+            || core.ring.iter().flatten().any(|&(post, _)| post as usize >= n)
+            || core.inject.len() != n
+            || core.as_of.len() != n
+            || core.touched.iter().any(|&i| i as usize >= n)
+        {
+            return Err(FullStateError::InvalidRing);
+        }
+        let mut sim = Sim::new(net, neurons, core.dt, core.mode).map_err(FullStateError::Sim)?;
+        if core.exact_timing {
+            sim = sim.with_exact_timing().map_err(FullStateError::Sim)?;
+        }
+        sim.ledger = core.ledger;
+        sim.t = core.t;
+        sim.epoch = core.epoch;
+        sim.origin_ns = core.origin_ns;
+        sim.period_ns = core.period_ns;
+        sim.ring = core.ring;
+        sim.inject = core.inject;
+        sim.touched = core.touched;
+        sim.as_of = core.as_of;
+        sim.revalidate_public_clock().map_err(FullStateError::Clock)?;
+        Ok(sim)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Mode, Sim, SimError};
