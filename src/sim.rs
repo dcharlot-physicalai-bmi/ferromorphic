@@ -4333,7 +4333,7 @@ mod full_state_tests {
     fn drive(base: f64, tick: u64) -> Vec<f64> {
         (0..6u64)
             .map(|k| {
-                if k == 5 || (tick + k) % 5 == 0 {
+                if k == 5 || (tick + k).is_multiple_of(5) {
                     0.0
                 } else {
                     base * (1.0 + 0.25 * k as f64)
