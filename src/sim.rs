@@ -4301,3 +4301,299 @@ mod tests {
         assert!(accepted_edits > 0 && refused_edits > accepted_edits, "{accepted_edits} {refused_edits}");
     }
 }
+
+#[cfg(test)]
+mod full_state_tests {
+    use super::{FULL_STATE_MAGIC, FullStateError, Mode, NeuronState, Sim, SimError, TimebaseError};
+    use crate::net::{Net, NetBuilder};
+
+    const PERIOD_NS: u64 = 100_000;
+
+    fn net6() -> Net {
+        let mut b = NetBuilder::new(6);
+        for &(pre, post, w, d) in &[
+            (0, 1, 2.0e-3, 0),
+            (1, 2, 1.5e-3, 1),
+            (2, 3, 2.5e-3, 3),
+            (3, 0, -1.0e-3, 2),
+            (4, 5, 2.0e-3, 0),
+            (5, 4, 1.0e-3, 1),
+            (0, 5, 3.0e-3, 2),
+            (2, 4, -0.5e-3, 0),
+            (5, 0, 0.0, 3),
+        ] {
+            b.connect(pre, post, w, d).unwrap();
+        }
+        b.build()
+    }
+
+    /// Uneven drive so the neurons do not move in lockstep and the ring is busy.
+    fn drive(base: f64, tick: u64) -> Vec<f64> {
+        (0..6u64)
+            .map(|k| {
+                if k == 5 || (tick + k) % 5 == 0 {
+                    0.0
+                } else {
+                    base * (1.0 + 0.25 * k as f64)
+                }
+            })
+            .collect()
+    }
+
+    fn build<N: NeuronState + Copy + core::fmt::Debug>(proto: N, mode: Mode, exact: bool, episode: bool) -> Sim<N> {
+        let dt = super::nominal_seconds(PERIOD_NS).unwrap();
+        let mut sim = Sim::new(net6(), vec![proto; 6], dt, mode).unwrap();
+        if exact {
+            sim = sim.with_exact_timing().unwrap();
+        }
+        if episode {
+            sim.episode_start(7_000, PERIOD_NS).unwrap();
+        }
+        sim
+    }
+
+    /// Run `before` ticks, export, restore into a fresh `Sim`, then run `after` more ticks on both
+    /// and require the same spikes and the same full-state bytes at every tick.
+    fn continues_bit_for_bit<N: NeuronState + Copy + core::fmt::Debug>(proto: N, base: f64, mode: Mode, exact: bool) -> usize {
+        let (before, after) = (137u64, 263u64);
+        let mut whole = build(proto, mode, exact, true);
+        let mut spikes = 0;
+        for tick in 0..before {
+            spikes += whole.step(&drive(base, tick)).len();
+        }
+        let bytes = whole.full_state_bytes();
+        let mut restored = Sim::<N>::from_full_state(&bytes).expect("own export restores");
+        assert_eq!(restored.full_state_bytes(), bytes, "{}: restore then export is the identity", N::STATE_MODEL);
+        assert_eq!(restored.state_bytes(), whole.state_bytes());
+        for tick in before..before + after {
+            let ext = drive(base, tick);
+            let a = whole.step(&ext);
+            let b = restored.step(&ext);
+            assert_eq!(a, b, "{} {mode:?} exact={exact}: spikes differ at tick {tick}", N::STATE_MODEL);
+            assert_eq!(
+                restored.full_state_bytes(),
+                whole.full_state_bytes(),
+                "{} {mode:?} exact={exact}: state differs at tick {tick}",
+                N::STATE_MODEL
+            );
+            spikes += a.len();
+        }
+        // The uninterrupted run is itself reproducible from scratch.
+        let mut fresh = build(proto, mode, exact, true);
+        for tick in 0..before + after {
+            fresh.step(&drive(base, tick));
+        }
+        assert_eq!(fresh.full_state_bytes(), whole.full_state_bytes());
+        assert!(spikes > 0, "{} {mode:?} exact={exact}: the run must spike to test anything", N::STATE_MODEL);
+        spikes
+    }
+
+    fn every_mode<N: NeuronState + Copy + core::fmt::Debug>(proto: N, base: f64) {
+        let mut runs = vec![(Mode::Clocked, false)];
+        if N::EXACT_OVER_GAPS {
+            runs.push((Mode::EventDriven, false));
+        }
+        if N::EXACT_TIMING {
+            runs.push((Mode::Clocked, true));
+            if N::EXACT_OVER_GAPS {
+                runs.push((Mode::EventDriven, true));
+            }
+        }
+        for (mode, exact) in runs {
+            continues_bit_for_bit(proto, base, mode, exact);
+        }
+        let mut record = Vec::new();
+        proto.put_state(&mut record);
+        assert_eq!(record.len(), N::STATE_LEN, "{}", N::STATE_MODEL);
+        let mut again = Vec::new();
+        N::take_state(&record).unwrap().put_state(&mut again);
+        assert_eq!(again, record, "{}", N::STATE_MODEL);
+        assert!(N::take_state(&record[..record.len() - 1]).is_err());
+        record.push(0);
+        assert_eq!(N::take_state(&record).err(), Some(FullStateError::TrailingBytes));
+    }
+
+    #[test]
+    fn every_neuron_model_continues_bit_for_bit_after_a_restore() {
+        use crate::convert::{Reset, SpikingRelu};
+        use crate::exponential::{AdEx, Eif, Qif, Theta};
+        use crate::hh::{HodgkinHuxley, ReducedHh};
+        use crate::neuron::{AdaptiveLif, IntegrateAndFire, Izhikevich, Lif};
+        every_mode(Lif::default(), 2e-8);
+        every_mode(IntegrateAndFire::default(), 6e-9);
+        every_mode(AdaptiveLif::new(Lif::default(), 0.1, 2e-3), 2e-8);
+        every_mode(Izhikevich::regular_spiking(), 6e-8);
+        every_mode(HodgkinHuxley::default(), 2e-9);
+        every_mode(ReducedHh::default(), 2e-9);
+        every_mode(SpikingRelu::new(1e-9, 1.0, Reset::BySubtraction), 2e-7);
+        every_mode(SpikingRelu::new(1e-9, 1.0, Reset::ToZero), 2e-7);
+        every_mode(Qif::default(), 2e-8);
+        every_mode(Theta::default(), 6e-8);
+        every_mode(Eif::default(), 2e-9);
+        every_mode(AdEx::default(), 2e-9);
+        let models = [
+            Lif::STATE_MODEL,
+            IntegrateAndFire::STATE_MODEL,
+            AdaptiveLif::STATE_MODEL,
+            Izhikevich::STATE_MODEL,
+            HodgkinHuxley::STATE_MODEL,
+            ReducedHh::STATE_MODEL,
+            SpikingRelu::STATE_MODEL,
+            Qif::STATE_MODEL,
+            Theta::STATE_MODEL,
+            Eif::STATE_MODEL,
+            AdEx::STATE_MODEL,
+        ];
+        let mut unique = models.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), models.len(), "model tags are distinct");
+    }
+
+    fn lif_sim(steps: u64, episode: bool) -> Sim<crate::neuron::Lif> {
+        let mut sim = build(crate::neuron::Lif::default(), Mode::Clocked, false, episode);
+        for tick in 0..steps {
+            sim.step(&drive(2e-8, tick));
+        }
+        sim
+    }
+
+    fn reseal(mut body: Vec<u8>) -> Vec<u8> {
+        let digest = crate::reservoir::sha256(&body);
+        body.extend_from_slice(&digest);
+        body
+    }
+
+    /// Byte offset of `state_bytes` inside the full state of a model with tag `tag`.
+    fn core_at(tag: &str) -> usize {
+        FULL_STATE_MAGIC.len() + 4 + 4 + tag.len() + 8
+    }
+
+    #[test]
+    fn the_full_state_golden_is_pinned_and_state_bytes_kept_its_meaning() {
+        use crate::neuron::Lif;
+        let sim = lif_sim(50, true);
+        let bytes = sim.full_state_bytes();
+        let core = sim.state_bytes();
+        let at = core_at(Lif::STATE_MODEL);
+        assert_eq!(&bytes[at..at + core.len()], &core[..], "state_bytes is embedded unchanged");
+        assert_eq!(bytes.len(), 970);
+        assert_eq!(
+            super::hex_lower(&crate::reservoir::sha256(&bytes)),
+            "7d9bc9c1400bd2b14d4d5336bb713b91733353b9e0a17fa6b1852ecbb05617f1"
+        );
+        assert_eq!(
+            super::hex_lower(&crate::reservoir::sha256(&core)),
+            "01e52c73cf8376050d5b95581a6a8e15389668ad2f067d6e517b7d94fc753f13"
+        );
+        assert_eq!(Sim::<Lif>::from_full_state(&bytes).unwrap().full_state_bytes(), bytes);
+    }
+
+    #[test]
+    fn truncated_corrupted_and_wrong_version_input_is_refused() {
+        use crate::neuron::{Izhikevich, Lif};
+        let bytes = lif_sim(40, true).full_state_bytes();
+        assert!(Sim::<Lif>::from_full_state(&bytes).is_ok());
+        for k in 0..bytes.len() {
+            assert!(Sim::<Lif>::from_full_state(&bytes[..k]).is_err(), "prefix of {k} bytes");
+        }
+        assert_eq!(Sim::<Lif>::from_full_state(&[]).err(), Some(FullStateError::Truncated));
+        assert_eq!(Sim::<Lif>::from_full_state(&bytes[..10]).err(), Some(FullStateError::Truncated));
+        assert_eq!(Sim::<Lif>::from_full_state(&bytes[..bytes.len() - 1]).err(), Some(FullStateError::ChecksumMismatch));
+        for k in 0..bytes.len() {
+            let mut bad = bytes.clone();
+            bad[k] ^= 0x01;
+            let got = Sim::<Lif>::from_full_state(&bad);
+            assert!(got.is_err(), "flipped byte {k}");
+        }
+        let mut extra = bytes.clone();
+        extra.push(0);
+        assert_eq!(Sim::<Lif>::from_full_state(&extra).err(), Some(FullStateError::ChecksumMismatch));
+        let mut bad = bytes.clone();
+        bad[0] = b'F';
+        assert_eq!(Sim::<Lif>::from_full_state(&bad).err(), Some(FullStateError::BadMagic));
+
+        let body = bytes[..bytes.len() - 32].to_vec();
+        let v = FULL_STATE_MAGIC.len();
+        for version in [0u32, 2, u32::MAX] {
+            let mut b = body.clone();
+            b[v..v + 4].copy_from_slice(&version.to_le_bytes());
+            assert_eq!(Sim::<Lif>::from_full_state(&reseal(b)).err(), Some(FullStateError::UnknownVersion { got: version }));
+        }
+        assert_eq!(Sim::<Izhikevich>::from_full_state(&bytes).err(), Some(FullStateError::WrongModel));
+
+        let mut b = body.clone();
+        b.push(0);
+        assert_eq!(Sim::<Lif>::from_full_state(&reseal(b)).err(), Some(FullStateError::TrailingBytes));
+
+        let core = core_at(Lif::STATE_MODEL);
+        let mut b = body.clone();
+        b[core + 8] = 2;
+        assert_eq!(Sim::<Lif>::from_full_state(&reseal(b)).err(), Some(FullStateError::BadValue), "mode byte");
+
+        // The record length is the 4 bytes before the neuron records.
+        let records = body.len() - 6 * <Lif as NeuronState>::STATE_LEN;
+        let mut b = body.clone();
+        b[records - 4..records].copy_from_slice(&63u32.to_le_bytes());
+        assert_eq!(
+            Sim::<Lif>::from_full_state(&reseal(b)).err(),
+            Some(FullStateError::WrongStateLength { got: 63, want: 64 })
+        );
+    }
+
+    #[test]
+    fn a_resealed_but_inconsistent_state_is_refused_by_name() {
+        use crate::hh::HodgkinHuxley;
+        use crate::neuron::{Izhikevich, Lif};
+        // A postsynaptic index past the net, in the net.
+        let sim = lif_sim(0, false);
+        let body = |s: &Sim<Lif>| {
+            let b = s.full_state_bytes();
+            b[..b.len() - 32].to_vec()
+        };
+        let mut s = sim.clone();
+        s.net.post[0] = 6;
+        assert_eq!(Sim::<Lif>::from_full_state(&reseal(body(&s))).err(), Some(FullStateError::InvalidNet));
+        let mut s = sim.clone();
+        s.net.offset[3] = s.net.offset[4] + 1;
+        assert_eq!(Sim::<Lif>::from_full_state(&reseal(body(&s))).err(), Some(FullStateError::InvalidNet));
+        let mut s = sim.clone();
+        s.net.delay[0] = s.net.max_delay + 1;
+        assert_eq!(Sim::<Lif>::from_full_state(&reseal(body(&s))).err(), Some(FullStateError::InvalidNet));
+        // A ring sized for another net.
+        let mut s = sim.clone();
+        s.net.max_delay += 1;
+        assert_eq!(Sim::<Lif>::from_full_state(&reseal(body(&s))).err(), Some(FullStateError::InvalidRing));
+        // An inject vector of the wrong length.
+        let mut s = sim.clone();
+        s.inject.push(0.0);
+        assert_eq!(Sim::<Lif>::from_full_state(&reseal(body(&s))).err(), Some(FullStateError::InvalidRing));
+        // A clock with an origin and no period.
+        let mut s = sim.clone();
+        s.origin_ns = Some(0);
+        assert!(matches!(
+            Sim::<Lif>::from_full_state(&s.full_state_bytes()).err(),
+            Some(FullStateError::Clock(TimebaseError::DtPeriodMismatch { .. }))
+        ));
+        // Exact timing on a model without it, and event-driven on a model that cannot jump gaps.
+        let izh = Sim::new(net6(), vec![Izhikevich::regular_spiking(); 6], 1e-4, Mode::Clocked).unwrap();
+        let mut b = body_of(&izh);
+        let core = core_at(Izhikevich::STATE_MODEL);
+        b[core + 8 + 1 + 8 + 8 + 1 + 1] = 1;
+        assert_eq!(Sim::<Izhikevich>::from_full_state(&reseal(b)).err(), Some(FullStateError::Sim(SimError::NoExactTiming)));
+        let mut b = body_of(&izh);
+        b[core + 8] = 1;
+        assert_eq!(Sim::<Izhikevich>::from_full_state(&reseal(b)).err(), Some(FullStateError::Sim(SimError::NotExactOverGaps)));
+        // A bool field outside 0 and 1: `armed` is the last byte of a Hodgkin-Huxley record.
+        let hh = Sim::new(net6(), vec![HodgkinHuxley::default(); 6], 1e-4, Mode::Clocked).unwrap();
+        let mut b = body_of(&hh);
+        let last = b.len() - 1;
+        b[last] = 2;
+        assert_eq!(Sim::<HodgkinHuxley>::from_full_state(&reseal(b)).err(), Some(FullStateError::BadValue));
+    }
+
+    fn body_of<N: NeuronState + Copy + core::fmt::Debug>(sim: &Sim<N>) -> Vec<u8> {
+        let b = sim.full_state_bytes();
+        b[..b.len() - 32].to_vec()
+    }
+}
