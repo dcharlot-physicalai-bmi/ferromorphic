@@ -1558,8 +1558,10 @@ pub enum EpisodeError {
         /// Count on the binding.
         n: u32,
     },
-    /// `t0` is not `origin_ns + m * period` for an integer `m >= 0`.
+    /// `t0` is at or after the origin and is not `origin_ns + k * period` for an integer `k`.
     OffGrid,
+    /// `t0` is before the envelope's `origin_ns`, so no `k >= 0` exists.
+    BeforeOrigin,
     /// `chunk_index` is not strictly greater than the previous accepted one.
     ChunkIndexNotIncreasing {
         /// Previous accepted index.
@@ -1569,6 +1571,8 @@ pub enum EpisodeError {
     },
     /// `t0` is earlier than the previous accepted `t0`.
     Late,
+    /// `t0` equals the previous accepted `t0`. A later `chunk_index` needs a strictly larger `k`.
+    RepeatedT0,
     /// The previous accepted state names a different envelope hash or epoch.
     ForeignPrevious,
 }
@@ -1608,10 +1612,12 @@ impl core::fmt::Display for EpisodeError {
             Self::NoActionSteps => f.write_str("n_action_steps is zero"),
             Self::TooManyActionSteps { n } => write!(f, "n_action_steps {n} is above {MAX_ACTION_STEPS}"),
             Self::OffGrid => f.write_str("t0 is not origin plus a whole number of periods"),
+            Self::BeforeOrigin => f.write_str("t0 is before the episode origin"),
             Self::ChunkIndexNotIncreasing { previous, got } => {
                 write!(f, "chunk_index {got} is not above the previous {previous}")
             }
             Self::Late => f.write_str("t0 is earlier than the previous accepted t0"),
+            Self::RepeatedT0 => f.write_str("t0 equals the previous accepted t0"),
             Self::ForeignPrevious => f.write_str("the previous state belongs to another episode"),
         }
     }
@@ -2210,9 +2216,10 @@ impl BindingState {
 /// [`EpisodeError::PeriodNotEnvelope`], [`EpisodeError::PeriodNotChunk`],
 /// [`EpisodeError::T0NotChunk`], [`EpisodeError::StepsNotChunk`],
 /// [`EpisodeError::NoActionSteps`], [`EpisodeError::TooManyActionSteps`],
-/// [`EpisodeError::OffGrid`] (which includes a `t0` before the origin),
+/// [`EpisodeError::BeforeOrigin`], [`EpisodeError::OffGrid`],
 /// [`EpisodeError::ForeignPrevious`], [`EpisodeError::ChunkIndexNotIncreasing`],
-/// [`EpisodeError::Late`]. [`EpisodeError::Overflow`] only if a checked product failed.
+/// [`EpisodeError::RepeatedT0`] for a `t0` equal to the previous one, [`EpisodeError::Late`]
+/// for an earlier one. [`EpisodeError::Overflow`] when a checked grid product does not fit.
 pub fn verify_chunk_binding(
     envelope: &EpisodeEnvelopeV2,
     binding: &ChunkBinding,
@@ -2252,6 +2259,9 @@ pub fn verify_chunk_binding(
         if binding.chunk_index <= prev.chunk_index {
             return Err(EpisodeError::ChunkIndexNotIncreasing { previous: prev.chunk_index, got: binding.chunk_index });
         }
+        if binding.t0 == prev.t0 {
+            return Err(EpisodeError::RepeatedT0);
+        }
         if rational_lt(binding.t0, prev.t0)? {
             return Err(EpisodeError::Late);
         }
@@ -2259,19 +2269,22 @@ pub fn verify_chunk_binding(
     Ok(BindingState { envelope_sha256, epoch: binding.epoch, chunk_index: binding.chunk_index, t0: binding.t0 })
 }
 
-/// `t0 == origin_ns + m * period` for an integer `m >= 0`, exactly.
+/// `t0` is on the grid iff some integer `k >= 0` satisfies
+/// `t0_num_ns * period_den == (origin_ns * period_den + k * period_num_ns) * t0_den`.
 ///
-/// With `t0 = a/b` and `period = p/q`, `m = (a - origin_ns * b) * q / (b * p)`, which must be a
-/// non-negative integer.
+/// This is the identity of Ferric's `smolvla-ferromotion-v3` interop section, in its divisibility
+/// form: `d = t0_num_ns * period_den - origin_ns * period_den * t0_den` must be `>= 0` and
+/// `period_num_ns * t0_den` must divide it. Every product is checked `u128`, and a product that
+/// does not fit is [`EpisodeError::Overflow`] rather than a rewritten, smaller expression, so both
+/// sides of the interop refuse the same inputs. `d < 0` is [`EpisodeError::BeforeOrigin`].
 fn require_on_grid(origin_ns: u64, period: NsRational, t0: NsRational) -> Result<(), EpisodeError> {
-    let origin_scaled = mul_u128(u128::from(origin_ns), u128::from(t0.den))?;
-    let a = u128::from(t0.num_ns);
-    if a < origin_scaled {
-        return Err(EpisodeError::OffGrid);
+    let lhs = mul_u128(u128::from(t0.num_ns), u128::from(period.den))?;
+    let base = mul_u128(mul_u128(u128::from(origin_ns), u128::from(period.den))?, u128::from(t0.den))?;
+    if lhs < base {
+        return Err(EpisodeError::BeforeOrigin);
     }
-    let num = mul_u128(a - origin_scaled, u128::from(period.den))?;
-    let den = mul_u128(u128::from(t0.den), u128::from(period.num_ns))?;
-    if den == 0 || num % den != 0 {
+    let step = mul_u128(u128::from(period.num_ns), u128::from(t0.den))?;
+    if step == 0 || (lhs - base) % step != 0 {
         return Err(EpisodeError::OffGrid);
     }
     Ok(())
@@ -4168,8 +4181,10 @@ mod tests {
         let s_one = rat(100_000_015, 3);
         assert!(verify(&shifted, &s_at(s_one), &facts(s_one, 5), None).is_ok());
         assert!(verify(&shifted, &s_at(rat(5, 1)), &facts(rat(5, 1), 5), None).is_ok());
-        assert_eq!(verify(&shifted, &s_at(rat(4, 1)), &facts(rat(4, 1), 5), None), Err(EpisodeError::OffGrid));
-        assert_eq!(verify(&shifted, &s_at(zero), &facts(zero, 5), None), Err(EpisodeError::OffGrid));
+        assert_eq!(verify(&shifted, &s_at(rat(4, 1)), &facts(rat(4, 1), 5), None), Err(EpisodeError::BeforeOrigin));
+        assert_eq!(verify(&shifted, &s_at(zero), &facts(zero, 5), None), Err(EpisodeError::BeforeOrigin));
+        assert_eq!(verify(&shifted, &s_at(rat(14, 3)), &facts(rat(14, 3), 5), None), Err(EpisodeError::BeforeOrigin));
+        assert_eq!(verify(&shifted, &s_at(rat(16, 3)), &facts(rat(16, 3), 5), None), Err(EpisodeError::OffGrid));
         assert_eq!(verify(&shifted, &s_at(one), &facts(one, 5), None), Err(EpisodeError::OffGrid));
 
         let next_t0 = rat(3_100_000_000, 3); // m = 31.
@@ -4184,8 +4199,19 @@ mod tests {
             Err(EpisodeError::ChunkIndexNotIncreasing { previous: 1, got: 0 })
         );
         assert_eq!(verify(&env, &at(2, t0, 50), &facts(t0, 50), Some(&second)), Err(EpisodeError::Late));
-        let same = verify(&env, &at(5, next_t0, 50), &facts(next_t0, 50), Some(&second)).unwrap();
-        assert_eq!((same.chunk_index(), same.t0()), (5, next_t0), "an equal t0 supersedes");
+        let just_before = rat(2_900_000_000, 3); // m = 29, two periods earlier.
+        assert_eq!(
+            verify(&env, &at(2, just_before, 50), &facts(just_before, 50), Some(&second)),
+            Err(EpisodeError::Late)
+        );
+        assert_eq!(
+            verify(&env, &at(5, next_t0, 50), &facts(next_t0, 50), Some(&second)),
+            Err(EpisodeError::RepeatedT0),
+            "a later index needs a strictly larger k, so an equal t0 is refused"
+        );
+        let next2 = rat(3_200_000_000, 3); // m = 32.
+        let third = verify(&env, &at(5, next2, 50), &facts(next2, 50), Some(&second)).unwrap();
+        assert_eq!((third.chunk_index(), third.t0()), (5, next2), "a strictly larger t0 with a larger index");
         let other_state = verify(&other, &foreign, &facts(t0, 50), None).unwrap();
         assert_eq!(
             verify(&env, &at(9, next_t0, 50), &facts(next_t0, 50), Some(&other_state)),
@@ -4230,9 +4256,106 @@ mod tests {
         let at = |t0| ChunkBinding::for_envelope(&env, u64::MAX, t0, 50, [0xff; 32]);
         assert!(super::verify_chunk_binding(&env, &at(max), &facts(max), None).is_ok());
         let tiny = rat(u64::MAX - 1, u64::MAX);
-        assert_eq!(super::verify_chunk_binding(&env, &at(tiny), &facts(tiny), None), Err(EpisodeError::OffGrid));
+        assert_eq!(super::verify_chunk_binding(&env, &at(tiny), &facts(tiny), None), Err(EpisodeError::BeforeOrigin));
         assert_eq!(super::require_on_grid(u64::MAX, rat(1, u64::MAX), rat(u64::MAX, 1)), Ok(()));
         assert_eq!(ChunkBinding::from_text(&at(max).to_text()), Ok(at(max)));
+    }
+
+    /// The grid identity of Ferric `smolvla-ferromotion-v3` (interop section): `t0` is on the
+    /// grid iff some `k >= 0` has `t0_num * pden == (origin * pden + k * pnum) * t0_den`.
+    #[test]
+    fn the_grid_is_ferric_v3s_identity_in_checked_u128() {
+        let grid = super::require_on_grid;
+        let p30 = rat(100_000_000, 3);
+        // k = 0: t0 is the origin itself, as an integer and as a rational with den 1.
+        assert_eq!(grid(0, p30, rat(0, 1)), Ok(()));
+        assert_eq!(grid(7, p30, rat(7, 1)), Ok(()));
+        // Non-trivial rationals on the 100000000/3 grid from origin 0 and from origin 5.
+        assert_eq!(grid(0, p30, rat(700_000_000, 3)), Ok(()), "k = 7");
+        assert_eq!(grid(0, p30, rat(100_000_000, 1)), Ok(()), "k = 3 is an integer t0");
+        assert_eq!(grid(5, p30, rat(100_000_015, 3)), Ok(()), "k = 1 from origin 5");
+        assert_eq!(grid(5, p30, rat(500_000_015, 3)), Ok(()), "k = 5 from origin 5");
+        // Off grid, at and after the origin.
+        assert_eq!(grid(0, p30, rat(50_000_000, 3)), Err(EpisodeError::OffGrid), "k = 1/2");
+        assert_eq!(grid(0, p30, rat(100_000_001, 3)), Err(EpisodeError::OffGrid));
+        assert_eq!(grid(5, p30, rat(100_000_000, 3)), Err(EpisodeError::OffGrid), "origin not added");
+        // Before the origin: no k >= 0 exists, including a t0 one period before it.
+        assert_eq!(grid(5, p30, rat(4, 1)), Err(EpisodeError::BeforeOrigin));
+        assert_eq!(grid(100_000_000, p30, rat(200_000_000, 3)), Err(EpisodeError::BeforeOrigin), "k = -1");
+        assert_eq!(grid(1, p30, rat(0, 1)), Err(EpisodeError::BeforeOrigin));
+        // Overflow of origin * period_den * t0_den is refused, not rewritten into a smaller form.
+        assert_eq!(grid(u64::MAX, p30, rat(1, u64::MAX)), Err(EpisodeError::Overflow));
+        assert_eq!(grid(u64::MAX, rat(u64::MAX, 2), rat(u64::MAX, 1)), Ok(()), "MAX * 2 * 1 fits u128, k = 0");
+        let env = EpisodeEnvelopeV2::try_new(1, rat(5_000_000, 3), p30, u64::MAX, TEST_NONCE).unwrap();
+        let t0 = rat(1, u64::MAX);
+        let binding = ChunkBinding::for_envelope(&env, 0, t0, 5, [7; 32]);
+        let facts = ChunkFacts { t0, period: p30, n_action_steps: 5 };
+        assert_eq!(super::verify_chunk_binding(&env, &binding, &facts, None), Err(EpisodeError::Overflow));
+        // Exhaustive agreement with the identity itself, searched over k, on small reduced values.
+        let mut on = 0usize;
+        for origin in 0..6u64 {
+            for (pn, pd) in [(1u64, 1u64), (2, 1), (3, 2), (5, 3), (7, 4)] {
+                for t0n in 0..40u64 {
+                    for t0d in 1..6u64 {
+                        let Ok(t0) = NsRational::try_new(t0n, t0d) else { continue };
+                        let lhs = u128::from(t0n) * u128::from(pd);
+                        let exists = (0..200u128).any(|k| {
+                            lhs == (u128::from(origin) * u128::from(pd) + k * u128::from(pn)) * u128::from(t0d)
+                        });
+                        let got = grid(origin, rat(pn, pd), t0);
+                        assert_eq!(got.is_ok(), exists, "origin {origin} period {pn}/{pd} t0 {t0n}/{t0d}");
+                        if !exists {
+                            let before = lhs < u128::from(origin) * u128::from(pd) * u128::from(t0d);
+                            let want = if before { EpisodeError::BeforeOrigin } else { EpisodeError::OffGrid };
+                            assert_eq!(got, Err(want));
+                        }
+                        on += usize::from(exists);
+                    }
+                }
+            }
+        }
+        assert!(on > 100, "{on} on-grid cases exercised");
+    }
+
+    /// Binding 1's four rational fields are `u64` decimal text: `u64::MAX` parses, `u64::MAX + 1`
+    /// is refused, and so are a sign and a leading zero.
+    #[test]
+    fn binding_rational_fields_are_canonical_u64_decimal() {
+        let g = GOLDEN_BINDING_FULL;
+        let max = "18446744073709551615";
+        let over = "18446744073709551616";
+        let cases = [
+            ("t0_num_ns 1000000000\nt0_den 1\n", format!("t0_num_ns {max}\nt0_den 1\n")),
+            ("t0_num_ns 1000000000\nt0_den 1\n", format!("t0_num_ns 1\nt0_den {max}\n")),
+            ("period_num_ns 20000000\nperiod_den 1\n", format!("period_num_ns {max}\nperiod_den 1\n")),
+            ("period_num_ns 20000000\nperiod_den 1\n", format!("period_num_ns 1\nperiod_den {max}\n")),
+        ];
+        for (old, new) in &cases {
+            let text = g.replace(old, new);
+            assert_ne!(text, g);
+            let parsed = ChunkBinding::from_text(&text).unwrap_or_else(|e| panic!("{new:?}: {e}"));
+            assert_eq!(parsed.to_text(), text, "u64::MAX round-trips");
+            let too_wide = text.replace(max, over);
+            assert_eq!(ChunkBinding::from_text(&too_wide), Err(EpisodeError::Overflow), "{new:?} + 1");
+        }
+        for key in ["t0_num_ns 1000000000", "t0_den 1", "period_num_ns 20000000", "period_den 1"] {
+            let (name, value) = key.split_once(' ').unwrap();
+            for bad in [format!("0{value}"), format!("+{value}"), format!("-{value}"), format!(" {value}")] {
+                let text = g.replace(&format!("{key}\n"), &format!("{name} {bad}\n"));
+                assert_ne!(text, g);
+                assert!(ChunkBinding::from_text(&text).is_err(), "{name} {bad:?} is refused");
+            }
+            let zeros = g.replace(&format!("{key}\n"), &format!("{name} 00\n"));
+            assert!(ChunkBinding::from_text(&zeros).is_err(), "{name} 00");
+        }
+        assert_eq!(
+            ChunkBinding::from_text(&g.replace("t0_den 1\n", "t0_den 01\n")),
+            Err(EpisodeError::BadDecimal)
+        );
+        assert_eq!(
+            ChunkBinding::from_text(&g.replace("period_den 1\n", "period_den +1\n")),
+            Err(EpisodeError::BadDecimal)
+        );
     }
 
     /// Fixed seed. Random reduced clocks and on-grid bindings round-trip byte for byte, verify,
