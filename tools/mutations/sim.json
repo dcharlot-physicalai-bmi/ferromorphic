@@ -347,13 +347,13 @@
  },
  {
   "label": "the grid accepts a t0 before the origin",
-  "old": "    if a < origin_scaled {\n        return Err(EpisodeError::OffGrid);\n    }\n    let num = mul_u128(a - origin_scaled",
-  "new": "    let num = mul_u128(a.wrapping_sub(origin_scaled)"
+  "old": "    if lhs < base {\n        return Err(EpisodeError::BeforeOrigin);\n    }",
+  "new": "    if lhs < base && false {\n        return Err(EpisodeError::BeforeOrigin);\n    }"
  },
  {
   "label": "the grid ignores the period denominator",
-  "old": "    let num = mul_u128(a - origin_scaled, u128::from(period.den))?;",
-  "new": "    let num = a - origin_scaled;"
+  "old": "    let lhs = mul_u128(u128::from(t0.num_ns), u128::from(period.den))?;",
+  "new": "    let lhs = u128::from(t0.num_ns);"
  },
  {
   "label": "the verifier accepts a foreign previous state",
@@ -419,5 +419,30 @@
   "label": "a bool byte of 2 reads as true",
   "old": "            1 => Ok(true),\n            _ => Err(FullStateError::BadValue),",
   "new": "            _ => Ok(true),"
+ },
+ {
+  "label": "an equal t0 with a later index is accepted",
+  "old": "        if binding.t0 == prev.t0 {\n            return Err(EpisodeError::RepeatedT0);",
+  "new": "        if false {\n            return Err(EpisodeError::RepeatedT0);"
+ },
+ {
+  "label": "an equal t0 is reported as Late",
+  "old": "            return Err(EpisodeError::RepeatedT0);",
+  "new": "            return Err(EpisodeError::Late);"
+ },
+ {
+  "label": "a grid product that overflows saturates instead of refusing",
+  "old": "    let base = mul_u128(mul_u128(u128::from(origin_ns), u128::from(period.den))?, u128::from(t0.den))?;",
+  "new": "    let base = u128::from(origin_ns).saturating_mul(u128::from(period.den)).saturating_mul(u128::from(t0.den));"
+ },
+ {
+  "label": "the grid step ignores the t0 denominator",
+  "old": "    let step = mul_u128(u128::from(period.num_ns), u128::from(t0.den))?;",
+  "new": "    let step = u128::from(period.num_ns);"
+ },
+ {
+  "label": "a decimal above u64::MAX wraps",
+  "old": "            .checked_mul(10)\n            .and_then(|v| v.checked_add(u64::from(b - b'0')))",
+  "new": "            .wrapping_mul(10)\n            .checked_add(u64::from(b - b'0'))"
  }
 ]
